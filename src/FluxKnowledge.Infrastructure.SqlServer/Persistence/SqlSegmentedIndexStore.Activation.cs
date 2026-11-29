@@ -13,7 +13,7 @@ public sealed partial class SqlSegmentedIndexStore
     public async ValueTask AbandonAsync(Guid candidateId, CancellationToken cancellationToken)
     {
         await using var strategyContext = await contexts.CreateDbContextAsync(cancellationToken);
-        var cleanupRoot = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        var cleanupRoot = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async _ =>
         {
             await using var context = await contexts.CreateDbContextAsync(cancellationToken);
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
@@ -39,7 +39,7 @@ public sealed partial class SqlSegmentedIndexStore
             await context.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return root;
-        });
+        }, cancellationToken);
         if (cleanupRoot) await CleanupTerminalRootWorklistAsync(candidateId, cancellationToken);
     }
 

@@ -296,9 +296,16 @@ public sealed class DerivedIndexRecoveryCoordinator : IDerivedIndexRecoveryStatu
             // catch up under a deployment hold so native readiness can precede release.
             var publisher = services.GetRequiredService<IIndexGenerationPublisher>();
             var candidate = await publisher.BuildAndPlaceAsync(Guid.Empty, cancellationToken);
-            if (await store.TryActivateRefreshAsync(candidate, cancellationToken))
-                projection = await store.ReadProjectionAsync(cancellationToken);
-            else await publisher.AbandonAsync(candidate, cancellationToken);
+            var activated = false;
+            try
+            {
+                activated = await store.TryActivateRefreshAsync(candidate, cancellationToken);
+            }
+            finally
+            {
+                if (!activated) await PublicationCandidateCleanup.TryAbandonAsync(publisher, candidate, _logger);
+            }
+            if (activated) projection = await store.ReadProjectionAsync(cancellationToken);
         }
         if (projection.ValidatedEmptyCatalogue && !projection.MaintenanceActive)
         {

@@ -30,6 +30,8 @@ public sealed partial class SqlToUsearchRebuildTests
     [InlineData("segment-sealed",2601,false,false)]
     [InlineData("segment-sealed",0,false,false)]
     [InlineData("segment-sealed",-2,false,true)]
+    [InlineData("manifest-sealed",0,true,false)]
+    [InlineData("manifest-sealed",-2,false,true)]
     public async Task SQL_failure_releases_only_known_unwound_candidate_work_and_keeps_unclassified_failures_pinned(
         string point,int number,bool released,bool refuseCleanup)
     {
@@ -52,13 +54,46 @@ public sealed partial class SqlToUsearchRebuildTests
         Assert.Same(fault.Failure,error);Assert.True(fault.Fired);
         Assert.Equal(refuseCleanup,error.Data.Contains("candidate-abandonment-failure"));
         var candidate=Assert.Single(await db.IndexPublicationCandidates.AsNoTracking().ToArrayAsync());
-        Assert.Equal(released?3:0,candidate.State);
+        Assert.Equal(released ? 3 : point == "manifest-sealed" ? 1 : 0, candidate.State);
+        Assert.Equal(point == "manifest-sealed", candidate.ResultGenerationId is not null);
         if(released)Assert.False(await db.IndexCandidateMembers.AnyAsync(m=>m.CandidateId==candidate.Id));
         Assert.Null((await db.IndexState.AsNoTracking().SingleAsync()).ActiveIndexGenerationId);
         Assert.True(await db.Vectors.AnyAsync());
         if(Directory.Exists(environment.IndexRoot))
             foreach(var file in Directory.EnumerateFiles(environment.IndexRoot,"index.usearch",SearchOption.AllDirectories))
                 using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None)){}
+    }
+
+    [NativeSqlServerTheory]
+    [InlineData(null, true)]
+    [InlineData("manifest-sealed", true)]
+    [InlineData("segment-sealed", false)]
+    public async Task Recovery_lease_disposal_failure_keeps_the_first_failure_and_only_releases_proven_candidate_work(
+        string? firstFault, bool manifestSealed)
+    {
+        await using var environment = await PipelineEnvironment.CreateAsync(_fixture,
+            "A failed publisher must retain its first failure across lease disposal.", publish: false, segmented: true);
+        await using var db = await environment.Factory.CreateDbContextAsync();
+        var draft = Guid.Parse((await db.Artifacts.SingleAsync(value => value.Stage == (int)PipelineStage.Embed)).SearchText!);
+        var commitFault = firstFault is null ? null : new CandidateSqlCommitFault(firstFault, 0);
+        var factory = new IndexingSqlFaultFactory(_fixture.ConnectionString, commitFault is null ? [] : [commitFault]);
+        var recovery = new SqlDerivedIndexRecoveryStore(factory, TimeProvider.System);
+        var disposalFault = new IOException("The recovery lease release acknowledgement was lost.");
+        var paths = new WindowsIndexSegmentReadLeaseFactory(environment.IndexRoot);
+        var publisher = new SegmentedIndexPublisher(environment.Builder,
+            new SqlSegmentedIndexStore(factory, TimeProvider.System, new WindowsInteractiveGpuOwnerProbe()),
+            new ProbeBoundaryRecoveryStore(recovery, () => Task.FromException(disposalFault)),
+            new UsearchSegmentBuilder(new(environment.IndexRoot), paths, new(2)),
+            new UsearchManifestValidator(new(environment.IndexRoot), paths), true);
+
+        var failure = await Assert.ThrowsAsync<IOException>(() => publisher.BuildAndPlaceAsync(draft, default).AsTask());
+
+        Assert.Same(commitFault?.Failure ?? disposalFault, failure);
+        Assert.Equal(commitFault is not null, failure.Data.Contains("publication-recovery-lease-disposal-failure"));
+        var candidate = Assert.Single(await db.IndexPublicationCandidates.AsNoTracking().ToArrayAsync());
+        Assert.Equal(manifestSealed ? 3 : 0, candidate.State);
+        Assert.Equal(manifestSealed, candidate.ResultGenerationId is not null);
+        Assert.Null((await db.IndexState.AsNoTracking().SingleAsync()).ActiveIndexGenerationId);
     }
 
     [NativeSqlServerTheory]
@@ -158,7 +193,9 @@ public sealed partial class SqlToUsearchRebuildTests
         {
             var hit=point=="prepared"
                 ?eventData.Context!.ChangeTracker.Entries<IndexPublicationCandidateEntity>().Any(e=>e.Entity.State==0&&!e.Entity.WorklistComplete)
-                :eventData.Context!.ChangeTracker.Entries<IndexSegmentEntity>().Any(e=>e.Entity.ProducingCandidateId!=null&&e.Entity.State==1);
+                : point == "manifest-sealed"
+                    ? eventData.Context!.ChangeTracker.Entries<IndexPublicationCandidateEntity>().Any(e => e.Entity.State == 1 && e.Entity.ResultGenerationId != null)
+                    : eventData.Context!.ChangeTracker.Entries<IndexSegmentEntity>().Any(e=>e.Entity.ProducingCandidateId!=null&&e.Entity.State==1);
             if(!Fired&&hit){Fired=true;throw Failure;}
             return Task.CompletedTask;
         }

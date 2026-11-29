@@ -1,3 +1,4 @@
+using FluxKnowledge.Application.Indexing;
 using FluxKnowledge.Application.Ports;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -68,9 +69,17 @@ public sealed class SourceDeletionCoordinator(
                         }
                     }
 
-                    var rebuilt = await store.PurgeAsync(workItem, candidate, cancellationToken).ConfigureAwait(false);
-                    if (candidate is not null && rebuilt.Phase == "rebuild-index" && generationPublisher is not null)
-                        await generationPublisher.AbandonAsync(candidate, cancellationToken);
+                    SourceDeletionRunResult rebuilt;
+                    try
+                    {
+                        rebuilt = await store.PurgeAsync(workItem, candidate, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        // A phase can come from a replay. The candidate store preserves a committed activation.
+                        if (candidate is not null && generationPublisher is not null)
+                            await PublicationCandidateCleanup.TryAbandonAsync(generationPublisher, candidate, _logger).ConfigureAwait(false);
+                    }
                     if (rebuilt.ContinueImmediately)
                     {
                         progressed = true;

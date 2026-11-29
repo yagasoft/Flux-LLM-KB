@@ -419,6 +419,23 @@ public sealed class StageWorkerTests
         Assert.Equal(Now.AddMinutes(1), retry.DueAtUtc);
     }
 
+    [Fact]
+    public async Task Publish_releases_a_new_candidate_when_the_transition_replays_an_existing_artifact()
+    {
+        var draft = new IndexGenerationDescriptor(Guid.NewGuid(), new string('a', 64), 4, "draft", new string('b', 64), 1);
+        var transitions = new RecordingTransitionStore { ExistingTransition = true };
+        var publisher = new RecordingGenerationPublisher(draft);
+        var worker = new PublishStageWorker(new StubIndexGenerationStore([], draft),
+            new StubPipelineReader(new string('a', 64), draft.Id.ToString("N")), publisher,
+            CreateTransitionService(transitions), new FixedTimeProvider());
+
+        await worker.ExecuteAsync(CreateWork(PipelineStage.Publish, PipelineOperations.Publish), CancellationToken.None);
+
+        var transition = Assert.Single(transitions.Transitions);
+        Assert.Equal(transition.IndexingOutput!.SegmentedCandidateId, Assert.Single(publisher.Abandoned));
+        Assert.Empty(transitions.Retries);
+    }
+
     private sealed class RecordingGenerationPublisher(IndexGenerationDescriptor draft) : IIndexGenerationPublisher
     {
         public int BuildCalls { get; private set; }
@@ -619,6 +636,7 @@ public sealed class StageWorkerTests
         public List<StageFailureRequest> Failures { get; } = [];
         public List<StageRetryRequest> Retries { get; } = [];
         public int ConflictsRemaining { get; set; }
+        public bool ExistingTransition { get; init; }
 
         public ValueTask<StageTransitionResult> TransitionAsync(
             StageTransitionRequest request,
@@ -635,7 +653,7 @@ public sealed class StageWorkerTests
                     request.Artifact.Id,
                     request.NextStage is null ? null : JobId.New(),
                     request.NextStage is null ? null : DispatchMessageId.New(),
-                    false));
+                    ExistingTransition));
         }
 
         public ValueTask FailAsync(

@@ -106,7 +106,8 @@ public static class ServiceCollectionExtensions
                 new UsearchSegmentBuilder(provider.GetRequiredService<UsearchIndexOptions>(), provider.GetRequiredService<IIndexSegmentReadLeaseFactory>(),
                     provider.GetService<IndexSegmentBuildOptions>()),
                 new UsearchManifestValidator(provider.GetRequiredService<UsearchIndexOptions>(), provider.GetRequiredService<IIndexSegmentReadLeaseFactory>()),
-                segmentedEnabled, provider.GetService<IRetainedProcessorFailureClassifier>())
+                segmentedEnabled, provider.GetService<IRetainedProcessorFailureClassifier>(),
+                provider.GetService<Microsoft.Extensions.Logging.ILogger<SegmentedIndexPublisher>>())
             : provider.GetRequiredService<UsearchGenerationBuilder>());
         if (segmentedEnabled)
         {

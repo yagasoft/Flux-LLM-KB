@@ -10,7 +10,7 @@ public interface IIndexGenerationPublisher
         Guid indexGenerationId,
         CancellationToken cancellationToken);
 
-    /// <summary>Release an exact sealed candidate after a known activation conflict; legacy placements have no candidate pin.</summary>
+    /// <summary>Release an exact sealed candidate after local work has unwound. A committed activation is preserved.</summary>
     ValueTask AbandonAsync(IndexGenerationCandidateSnapshot candidate, CancellationToken cancellationToken) => ValueTask.CompletedTask;
 }
 

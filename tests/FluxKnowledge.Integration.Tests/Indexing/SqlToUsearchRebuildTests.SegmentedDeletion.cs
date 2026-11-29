@@ -1,3 +1,4 @@
+using FluxKnowledge.Application.Gpu;
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Domain.Sources;
@@ -147,6 +148,94 @@ public sealed partial class SqlToUsearchRebuildTests
         { Assert.Equal("completed", value.Phase); Assert.Null(value.ReasonCode); });
         Assert.False(await verification.SourceRootConfigurations.AnyAsync());
         await AssertSegmentedOracleAsync(environment);
+    }
+
+    [NativeSqlServerFact]
+    public async Task Source_deletion_waits_for_a_sealed_publication_and_resumes_after_proved_owner_exit()
+    {
+        await using var environment = await PipelineEnvironment.CreateAsync(_fixture,
+            "The unrelated keeper remains searchable.", segmented: true);
+        var sourceDirectory = Path.Combine(environment.ArtifactRoot, "fixture-source");
+        Directory.CreateDirectory(sourceDirectory);
+        var sourceFile = Path.Combine(sourceDirectory, "publication.txt");
+        const string sourceText = "The temporary source remains on disk after its index is deleted.";
+        await File.WriteAllTextAsync(sourceFile, sourceText);
+        var recordId = await environment.AddRetainedAndPumpAsync(sourceText, "publication", sourceDirectory);
+        using var scope = environment.Services.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IIndexGenerationPublisher>();
+        // Leave the real sealed candidate unacknowledged, as on interruption before ownership handoff.
+        var stranded = await publisher.BuildAndPlaceAsync(Guid.Empty, default);
+        var candidateId = stranded.SegmentedCandidateId!.Value;
+        var operation = Guid.NewGuid();
+        Guid root;
+        await using (var db = await environment.Factory.CreateDbContextAsync())
+        {
+            var candidate = await db.IndexPublicationCandidates.SingleAsync(value => value.Id == candidateId);
+            Assert.Equal(1, candidate.State);
+            Assert.Null(candidate.CompletedAtUtc);
+            Assert.Equal(stranded.Generation.Id, candidate.ResultGenerationId);
+            root = await (from record in db.PipelineRecords join revision in db.SourceRevisions on record.SourceRevisionId equals revision.Id
+                where record.Id == recordId select revision.SourceRootId).SingleAsync();
+            (await db.SourceRootConfigurations.SingleAsync(value => value.Id == root)).State = (int)SourceRootState.Deleting;
+            var state = await db.IndexState.SingleAsync();
+            db.IndexProjectionChanges.Add(new() { CorpusEpoch = state.CorpusEpoch, CorpusVersion = ++state.CorpusVersion,
+                ScopeKind = 3, ScopeId = root, CreatedAtUtc = DateTimeOffset.UtcNow });
+            db.SourceDeletionOperations.Add(new() { Id = operation, SourceRootId = root, Phase = "accepted",
+                CreatedAtUtc = DateTimeOffset.UtcNow, UpdatedAtUtc = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync();
+        }
+
+        var ownerProbe = new PublicationRecoveryOwnerProbe();
+        var maintenance = await SegmentCatalogueMaintenanceTests.OperationsAsync(environment, ownerProbe);
+        var store = new SqlSourceDeletionStore(environment.Factory, TimeProvider.System, queryOwnerProbe: new WindowsInteractiveGpuOwnerProbe());
+        var coordinator = new SourceDeletionCoordinator(store, publisher,
+            new WindowsSourceDeletionFileStore(environment.ArtifactRoot, environment.IndexRoot),
+            new SqlSourceArtifactPublicationGate(environment.Factory), new SqlDerivedIndexRecoveryStore(environment.Factory, TimeProvider.System),
+            indexMaintenance: maintenance);
+
+        await using var check = await environment.Factory.CreateDbContextAsync();
+        var target = stranded.Generation.Id.ToString("N");
+        for (var attempt = 0; attempt < 12; attempt++)
+        {
+            await coordinator.RunOneAsync(default);
+            if (await check.SourceDeletionOperations.AnyAsync(value => value.Id == operation &&
+                value.ReasonCode == "source-delete-segment-retirement-manifest-referenced")) break;
+        }
+        foreach (var observation in new[] { GpuInteractiveOwnerObservation.Alive, GpuInteractiveOwnerObservation.Unknown })
+        {
+            ownerProbe.Observation = observation;
+            await maintenance.RunOnceAsync(default);
+            await coordinator.RunOneAsync(default);
+            var deletion = await check.SourceDeletionOperations.AsNoTracking().SingleAsync(value => value.Id == operation);
+            Assert.Equal("cleanup-memberships", deletion.Phase);
+            Assert.Equal("source-delete-segment-retirement-manifest-referenced", deletion.ReasonCode);
+            Assert.Equal(1, await check.IndexPublicationCandidates.Where(value => value.Id == candidateId).Select(value => value.State).SingleAsync());
+            Assert.True(await check.SourceDeletionCleanupItems.AnyAsync(value => value.SourceDeletionOperationId == operation &&
+                value.StorageKind == 3 && value.RelativePath == target && value.State == 0));
+            Assert.True(File.Exists(Path.Combine(stranded.Generation.IndexPath, "manifest.json")));
+        }
+
+        ownerProbe.Observation = GpuInteractiveOwnerObservation.Exited;
+        await maintenance.RunOnceAsync(default);
+        var abandoned = await check.IndexPublicationCandidates.AsNoTracking().SingleAsync(value => value.Id == candidateId);
+        Assert.Equal(3, abandoned.State);
+        Assert.NotNull(abandoned.CompletedAtUtc);
+        for (var attempt = 0; attempt < 24 && await check.SourceDeletionOperations.AnyAsync(value => value.Id == operation && value.State != 3); attempt++)
+            await coordinator.RunOneAsync(default);
+
+        Assert.Equal("completed", await check.SourceDeletionOperations.Where(value => value.Id == operation).Select(value => value.Phase).SingleAsync());
+        Assert.False(await check.SourceRootConfigurations.AnyAsync(value => value.Id == root));
+        Assert.Equal(sourceText, await File.ReadAllTextAsync(sourceFile));
+        await AssertSegmentedOracleAsync(environment);
+    }
+
+    private sealed class PublicationRecoveryOwnerProbe : IGpuInteractiveOwnerProbe
+    {
+        public GpuInteractiveOwnerIdentity Current { get; } = new WindowsInteractiveGpuOwnerProbe().Current;
+        public GpuInteractiveOwnerObservation Observation { get; set; } = GpuInteractiveOwnerObservation.Alive;
+
+        public GpuInteractiveOwnerObservation Observe(GpuInteractiveOwnerIdentity owner) =>
+            owner == Current ? Observation : GpuInteractiveOwnerObservation.Unknown;
     }
 
     private static async Task<SourceDeletionWorkItem> LeaseDeletionFixtureAsync(PipelineEnvironment environment, Guid id)

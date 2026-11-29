@@ -11,7 +11,7 @@ public sealed partial class SqlSegmentedIndexStore
         int deleted;
         do
         {
-            deleted = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            deleted = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async _ =>
             {
                 await using var context = await contexts.CreateDbContextAsync(token);
                 await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, token);
@@ -24,7 +24,7 @@ public sealed partial class SqlSegmentedIndexStore
                     $"DELETE TOP ({MetadataPageSize}) FROM [IndexCandidateMembers] WHERE [CandidateId] = {candidateId};", token);
                 await transaction.CommitAsync(token);
                 return count;
-            });
+            }, token);
         } while (deleted != 0);
     }
 }

@@ -125,9 +125,52 @@ public sealed class SourceDeletionCoordinatorTests
         Assert.Null(store.RecordedReason);
     }
 
+    [Fact]
+    public async Task A_cancelled_survivor_cutover_releases_its_sealed_candidate_and_preserves_cancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var original = new OperationCanceledException(cancellation.Token);
+        var store = new FailingStore(original)
+        {
+            Phase = "rebuild-index",
+            BeforePurgeFailure = cancellation.Cancel
+        };
+        var publisher = new SurvivorPublisher();
+        var coordinator = new SourceDeletionCoordinator(store, publisher);
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => coordinator.RunOneAsync(cancellation.Token).AsTask());
+
+        Assert.Same(original, error);
+        Assert.Same(publisher.Candidate, publisher.Abandoned);
+        Assert.Null(store.RecordedReason);
+    }
+
+    private sealed class SurvivorPublisher : IIndexGenerationPublisher
+    {
+        public IndexGenerationCandidateSnapshot Candidate { get; } =
+            new(new(Guid.NewGuid(), "test", 1, "", "", 1, FormatVersion: 2), [], SegmentedCandidateId: Guid.NewGuid());
+        public IndexGenerationCandidateSnapshot? Abandoned { get; private set; }
+
+        public ValueTask<IndexGenerationCandidateSnapshot> BuildAndPlaceAsync(Guid indexGenerationId, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Candidate);
+
+        public ValueTask<IndexGenerationDescriptor> RebuildFromSqlAsync(Guid indexGenerationId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask AbandonAsync(IndexGenerationCandidateSnapshot candidate, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Abandoned = candidate;
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class FailingStore(Exception cleanupError) : ISourceDeletionStore
     {
         private bool _claimed;
+        public string Phase { get; init; } = "cleanup-memberships";
+        public Action? BeforePurgeFailure { get; init; }
         public Exception? ClaimError { get; init; }
         public Exception? FailureRecordingError { get; init; }
         public string? RecordedReason { get; private set; }
@@ -140,12 +183,15 @@ public sealed class SourceDeletionCoordinatorTests
             if (_claimed) return ValueTask.FromResult<SourceDeletionWorkItem?>(null);
             _claimed = true;
             return ValueTask.FromResult<SourceDeletionWorkItem?>(
-                new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "cleanup-memberships"));
+                new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Phase));
         }
 
         public ValueTask<SourceDeletionRunResult> PurgeAsync(SourceDeletionWorkItem workItem,
-            IndexGenerationCandidateSnapshot? survivorGeneration, CancellationToken cancellationToken) =>
-            ValueTask.FromException<SourceDeletionRunResult>(cleanupError);
+            IndexGenerationCandidateSnapshot? survivorGeneration, CancellationToken cancellationToken)
+        {
+            BeforePurgeFailure?.Invoke();
+            return ValueTask.FromException<SourceDeletionRunResult>(cleanupError);
+        }
 
         public ValueTask<IReadOnlyList<SourceDeletionFileTarget>> ReadPendingCleanupAsync(
             SourceDeletionWorkItem workItem, CancellationToken cancellationToken, int maxTargets = 1) => throw new NotSupportedException();

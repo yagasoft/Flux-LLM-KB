@@ -14,8 +14,7 @@ public sealed class PublishStageWorker(
     IIndexGenerationPublisher publisher,
     StageTransitionService transitions,
     TimeProvider timeProvider,
-    ILogger<PublishStageWorker>? logger = null,
-    IRetainedProcessorFailureClassifier? failureClassifier = null) : IStageWorker
+    ILogger<PublishStageWorker>? logger = null) : IStageWorker
 {
     public string Operation => PipelineOperations.Publish;
 
@@ -47,13 +46,14 @@ public sealed class PublishStageWorker(
         {
             cancellationToken.ThrowIfCancellationRequested();
             IndexGenerationCandidateSnapshot? candidate = null;
+            Exception? activationFailure = null;
             try
             {
                 setPhase("snapshot-vector-loading-and-placement");
                 candidate = await publisher.BuildAndPlaceAsync(generation.Id, cancellationToken);
                 var placed = candidate.Generation;
                 setPhase("activation");
-                await transitions.TransitionAsync(new StageTransitionRequest(
+                var result = await transitions.TransitionAsync(new StageTransitionRequest(
                     workItem.DispatchMessage, workItem.Job,
                     new StageArtifact(Guid.NewGuid(), PipelineStage.Publish,
                         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(placed.MetadataChecksum))),
@@ -63,6 +63,7 @@ public sealed class PublishStageWorker(
                         ActivateMembership: candidate.Vectors,
                         ExpectedCorpusStamp: candidate.ExpectedCorpusStamp,
                         SegmentedCandidateId: candidate.SegmentedCandidateId)), cancellationToken);
+                if (!result.ExistingTransition) candidate = null;
                 return;
             }
             catch (IndexStorageCapacityException)
@@ -73,33 +74,19 @@ public sealed class PublishStageWorker(
             }
             catch (PublicationSnapshotConflictException exception)
             {
+                activationFailure = exception;
                 PublicationDiagnostics.Failure(logger, workItem.Job.JobId.Value, "publication-snapshot-conflict", exception);
-                if (candidate is not null)
-                {
-                    try { await publisher.AbandonAsync(candidate, cancellationToken); }
-                    catch (Exception cleanup) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        // Retain the durable pin on an uncertain acknowledgement; do not turn contention into a permanent failure.
-                        PublicationDiagnostics.Failure(logger, workItem.Job.JobId.Value, "candidate-abandonment", cleanup);
-                    }
-                }
                 // Valid vectors and immutable placements are reusable; only membership changed.
             }
-            catch (Exception exception) when (failureClassifier?.TryClassify(exception, out _) == true)
+            catch (Exception exception)
             {
-                // Build has returned and its native handles have unwound. A lost
-                // activation acknowledgement must never revoke committed output;
-                // the store checks the exact owner and leaves activated state intact.
-                if (candidate is not null)
-                {
-                    try { await publisher.AbandonAsync(candidate, cancellationToken); }
-                    catch (Exception cleanup) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        exception.Data["candidate-abandonment-failure"] = cleanup.GetType().Name;
-                        PublicationDiagnostics.Failure(logger, workItem.Job.JobId.Value, "candidate-abandonment", cleanup);
-                    }
-                }
+                activationFailure = exception;
                 throw;
+            }
+            finally
+            {
+                if (candidate is not null)
+                    await PublicationCandidateCleanup.TryAbandonAsync(publisher, candidate, logger, activationFailure);
             }
         }
         await transitions.RetryAsync(new StageRetryRequest(workItem.DispatchMessage, workItem.Job,
