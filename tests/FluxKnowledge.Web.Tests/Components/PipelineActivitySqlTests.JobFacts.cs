@@ -151,6 +151,185 @@ public sealed partial class PipelineActivitySqlTests
         await context.Database.CloseConnectionAsync();
     }
 
+    [NativeSqlServerTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Snapshot_job_facts_count_repeated_removal_evidence_once(bool repeatBlocker)
+    {
+        await EnableOwnedSnapshotAsync();
+        var now = DateTimeOffset.UtcNow;
+        var root = await AddActivityRootAsync(now);
+        var removed = Revision(Guid.NewGuid(), root, "removed-evidence.txt", now, suppressed: true);
+        var removedRecord = await SeedActivityJobAsync(root, now, PublicJobState.Failed, null, source: removed);
+        var currentRecord = await SeedActivityJobAsync(root, now, PublicJobState.WorkerQueued, null);
+
+        await using var context = new TestDbContextFactory(_fixture.ConnectionString).CreateDbContext();
+        var removedJob = await context.Jobs.Where(job => job.PipelineRecordId == removedRecord).Select(job => job.Id).SingleAsync();
+        var blocker = new { Id = removedJob, Blocker = 2 };
+        var evidence = new SqlGpuActivityReadEvidence("[]", 0,
+            RemovedInputIdsJson: JsonSerializer.Serialize(repeatBlocker ? new[] { removed.Id } : new[] { removed.Id, removed.Id }),
+            RemovedJobBlockersJson: JsonSerializer.Serialize(repeatBlocker ? new[] { blocker, blocker } : new[] { blocker }));
+        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot);
+        await using var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default);
+        var admission = new DeploymentHoldAdmission(false, null);
+        await scope.MaterializeGpuFactsAsync(now, evidence, default);
+        await scope.MaterializeJobFactsAsync(now, admission, evidence, default);
+
+        var rows = await SqlPipelineActivityQuery.Jobs(context, now, admission, scope, evidence)
+            .Where(job => job.PipelineRecordId == removedRecord || job.PipelineRecordId == currentRecord)
+            .ToArrayAsync();
+        var historical = Assert.Single(rows, job => job.PipelineRecordId == removedRecord);
+        Assert.True(historical.IsHistorical);
+        Assert.Equal(2, historical.RemovalCleanupBlocker);
+        var current = Assert.Single(rows, job => job.PipelineRecordId == currentRecord);
+        Assert.False(current.IsHistorical);
+        Assert.Equal(0, current.RemovalCleanupBlocker);
+        await scope.CompleteAsync(default);
+        await transaction.CommitAsync();
+    }
+
+    [NativeSqlServerFact]
+    public async Task Conflicting_blockers_fail_the_snapshot_and_batch_tables_do_not_survive()
+    {
+        await EnableOwnedSnapshotAsync();
+        var now = DateTimeOffset.UtcNow;
+        var root = await AddActivityRootAsync(now);
+        var record = await SeedActivityJobAsync(root, now, PublicJobState.Failed, null, suppressed: true);
+        await using var context = new TestDbContextFactory(_fixture.ConnectionString).CreateDbContext();
+        var job = await context.Jobs.Where(row => row.PipelineRecordId == record).Select(row => row.Id).SingleAsync();
+        var conflicting = new SqlGpuActivityReadEvidence("[]", 0,
+            RemovedJobBlockersJson: JsonSerializer.Serialize(new[] { new { Id = job, Blocker = 1 }, new { Id = job, Blocker = 2 } }));
+        var clean = new SqlGpuActivityReadEvidence("[]", 0);
+        var admission = new DeploymentHoldAdmission(false, null);
+
+        await context.Database.OpenConnectionAsync();
+        await using (var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot))
+        {
+            await using (var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default))
+            {
+                await scope.MaterializeGpuFactsAsync(now, conflicting, default);
+                await Assert.ThrowsAsync<Microsoft.Data.SqlClient.SqlException>(() =>
+                    scope.MaterializeJobFactsAsync(now, admission, conflicting, default).AsTask());
+                Assert.Throws<InvalidOperationException>(() => SqlPipelineActivityQuery.Jobs(context, now, admission, scope, conflicting));
+            }
+            await transaction.RollbackAsync();
+        }
+        await AssertNoRemovedEvidenceTablesAsync(context);
+        await using (var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot))
+        await using (var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default))
+        {
+            await scope.MaterializeGpuFactsAsync(now, clean, default);
+            await scope.MaterializeJobFactsAsync(now, admission, clean, default);
+            Assert.Equal(0, (await SqlPipelineActivityQuery.Jobs(context, now, admission, scope, clean)
+                .SingleAsync(row => row.Id == job)).RemovalCleanupBlocker);
+            await scope.CompleteAsync(default);
+            await transaction.CommitAsync();
+        }
+        await context.Database.CloseConnectionAsync();
+    }
+
+    [NativeSqlServerFact]
+    public async Task Cancelling_the_job_facts_batch_after_preparation_allows_a_fresh_snapshot_on_the_open_connection()
+    {
+        await EnableOwnedSnapshotAsync();
+        var now = DateTimeOffset.UtcNow;
+        var evidence = new SqlGpuActivityReadEvidence("[]", 0);
+        var admission = new DeploymentHoldAdmission(false, null);
+        var preparedLock = $"job-evidence-prepared-{Guid.NewGuid():N}";
+        var delay = new DelayAfterJobEvidencePreparation(preparedLock);
+        await using var observer = new TestDbContextFactory(_fixture.ConnectionString).CreateDbContext();
+        await observer.Database.OpenConnectionAsync();
+        await using var context = new TestDbContextFactory(_fixture.ConnectionString, delay).CreateDbContext();
+        await context.Database.OpenConnectionAsync();
+        var connection = (Microsoft.Data.SqlClient.SqlConnection)context.Database.GetDbConnection();
+        var connectionId = connection.ClientConnectionId;
+
+        await using (var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot))
+        {
+            await using (var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default))
+            {
+                await scope.MaterializeGpuFactsAsync(now, evidence, default);
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var population = scope.MaterializeJobFactsAsync(now, admission, evidence, stop.Token).AsTask();
+                var prepared = false;
+                using (var observation = new CancellationTokenSource(TimeSpan.FromSeconds(6)))
+                {
+                    try
+                    {
+                        while (!observation.IsCancellationRequested && !population.IsCompleted)
+                        {
+                            // The same batch takes this transaction-owned lock
+                            // after loading the evidence and before its delay.
+                            var available = await observer.Database.SqlQuery<int>(
+                                $"SELECT APPLOCK_TEST('public', {preparedLock}, 'Exclusive', 'Session') AS [Value]")
+                                .SingleAsync(observation.Token);
+                            if (available == 0)
+                            {
+                                prepared = true;
+                                break;
+                            }
+                            await Task.Delay(50, observation.Token);
+                        }
+                    }
+                    catch (OperationCanceledException) when (observation.IsCancellationRequested) { }
+                    finally { await stop.CancelAsync(); }
+                }
+                var failure = await Record.ExceptionAsync(() => population);
+                Assert.True(prepared, "The SQL batch must reach the point after preparing removal evidence.");
+                Assert.True(failure is OperationCanceledException ||
+                    failure is Microsoft.Data.SqlClient.SqlException sql && sql.Errors.Cast<Microsoft.Data.SqlClient.SqlError>()
+                        .All(error => error.Number is 0 or 3621), failure?.ToString());
+                Assert.Throws<InvalidOperationException>(() => SqlPipelineActivityQuery.Jobs(context, now, admission, scope, evidence));
+            }
+            await transaction.RollbackAsync();
+        }
+
+        Assert.Equal(connectionId, connection.ClientConnectionId);
+        await AssertNoRemovedEvidenceTablesAsync(context);
+        await using (var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot))
+        await using (var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default))
+        {
+            await scope.MaterializeGpuFactsAsync(now, evidence, default);
+            await scope.MaterializeJobFactsAsync(now, admission, evidence, default);
+            _ = await SqlPipelineActivityQuery.Jobs(context, now, admission, scope, evidence).ToArrayAsync();
+            await scope.CompleteAsync(default);
+            await transaction.CommitAsync();
+        }
+        await context.Database.CloseConnectionAsync();
+    }
+
+    private sealed class DelayAfterJobEvidencePreparation(string preparedLock) : DbCommandInterceptor
+    {
+        private bool _injected;
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            const string insert = "INSERT INTO #FluxPipelineJobFacts";
+            if (!_injected && command.CommandText.Contains(insert, StringComparison.Ordinal))
+            {
+                _injected = true;
+                command.CommandText = command.CommandText.Replace(insert, $"""
+                    DECLARE @testLock int;
+                    EXEC @testLock = sys.sp_getapplock @Resource=N'{preparedLock}', @LockMode='Exclusive',
+                        @LockOwner='Transaction', @LockTimeout=0;
+                    IF @testLock < 0 THROW 51000, 'Could not signal job evidence preparation.', 1;
+                    WAITFOR DELAY '00:00:08';
+                    {insert}
+                    """, StringComparison.Ordinal);
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private static async Task AssertNoRemovedEvidenceTablesAsync(FluxKnowledgeDbContext context)
+    {
+        Assert.Equal(0, await context.Database.SqlQueryRaw<int>("""
+            SELECT CASE WHEN OBJECT_ID('tempdb..#FluxPipelineRemovedInputs') IS NULL
+                AND OBJECT_ID('tempdb..#FluxPipelineRemovedJobBlockers') IS NULL THEN 0 ELSE 1 END AS [Value]
+            """).SingleAsync());
+    }
+
     private static Task<int> JobFactsTableExistsAsync(FluxKnowledgeDbContext context) => context.Database.SqlQueryRaw<int>(
         "SELECT CASE WHEN OBJECT_ID('tempdb..#FluxPipelineJobFacts') IS NULL THEN 0 ELSE 1 END AS [Value]").SingleAsync();
 

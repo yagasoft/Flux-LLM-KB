@@ -41,7 +41,7 @@ public static class SqlPipelineActivityQuery
         });
     }
 
-    private static string JobsSql(bool facts, bool noActiveRebuild = false)
+    private static string JobsSql(bool facts, bool noActiveRebuild = false, bool materializedRemoval = false)
     {
         var activeRebuildJob = noActiveRebuild ? "1 = 0" : SqlCorpusRebuildEligibility.ActiveJob("j.Id");
         var rebuildAdmission = noActiveRebuild
@@ -110,8 +110,8 @@ public static class SqlPipelineActivityQuery
             LEFT JOIN SourceRootConfigurations r ON r.Id = s.SourceRootId
             LEFT JOIN SourceRevisions owner ON owner.Id = s.ParentSourceRevisionId
             LEFT JOIN SourceRevisions archiveOwner ON archiveOwner.Id = owner.ParentSourceRevisionId
-            {{RemovedInputJoin}}
-            LEFT JOIN OPENJSON(@removedJobBlockers) WITH (Id uniqueidentifier '$.Id', Blocker int '$.Blocker') removedJob
+            {{(materializedRemoval ? "LEFT JOIN #FluxPipelineRemovedInputs removal ON removal.Id = p.SourceRevisionId" : RemovedInputJoin)}}
+            LEFT JOIN {{(materializedRemoval ? "#FluxPipelineRemovedJobBlockers" : RemovedJobBlockersJson)}} removedJob
               ON removedJob.Id = j.Id
             {{(facts ? "LEFT JOIN #FluxPipelineGpuFacts gpu ON gpu.ParentJobId = j.Id AND gpu.SourceRevision = j.SourceRevision" : "")}}
             WHERE j.PublicState <> 4
@@ -137,12 +137,23 @@ public static class SqlPipelineActivityQuery
             .AnyAsync(state => state.Id == 1 && state.CorpusRebuildOperationId != null, cancellationToken).ConfigureAwait(false);
         if (context.Database.CurrentTransaction?.TransactionId != transaction.TransactionId)
             throw new InvalidOperationException("Job fact query selection cannot leave its Snapshot transaction.");
-        // Interpolated fragments are fixed SQL definitions; runtime values remain
-        // SqlParameters, as in the original composed job query.
+        // Consume these tables in the same parameterised batch so they are scoped
+        // to this execution. Indexing the evidence avoids repeated JSON expansion
+        // when SQL Server chooses a nested-loop join for a large job history.
         var sql = $$"""
+            CREATE TABLE #FluxPipelineRemovedInputs (
+                Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED);
+            CREATE TABLE #FluxPipelineRemovedJobBlockers (
+                Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED, Blocker int NOT NULL);
+
+            INSERT INTO #FluxPipelineRemovedInputs (Id)
+            SELECT DISTINCT Id FROM OPENJSON(@removedInputIds) WITH (Id uniqueidentifier '$');
+            INSERT INTO #FluxPipelineRemovedJobBlockers (Id, Blocker)
+            SELECT DISTINCT Id, Blocker FROM {{RemovedJobBlockersJson}};
+
             INSERT INTO #FluxPipelineJobFacts ({{JobFactColumns}})
             SELECT {{JobFactColumns}} FROM (
-            {{JobsSql(true, noActiveRebuild: !activeRebuild)}}
+            {{JobsSql(true, noActiveRebuild: !activeRebuild, materializedRemoval: true)}}
             ) source;
             """;
         await context.Database.ExecuteSqlRawAsync(sql, Parameters(now, admission, evidence), cancellationToken).ConfigureAwait(false);
@@ -217,6 +228,10 @@ public static class SqlPipelineActivityQuery
 
     // Every condition here proves applicability; timestamps are deliberately not used.
     private static string HistoricalBinding => HistoricalBindingFor(SqlCorpusRebuildEligibility.ActiveJob("j.Id"));
+    private const string RemovedJobBlockersJson = """
+        OPENJSON(@removedJobBlockers) WITH (Id uniqueidentifier '$.Id', Blocker int '$.Blocker')
+        """;
+
     private const string RemovedInputJoin = """
         LEFT JOIN OPENJSON(@removedInputIds) WITH (Id uniqueidentifier '$') removal ON removal.Id = p.SourceRevisionId
         """;
