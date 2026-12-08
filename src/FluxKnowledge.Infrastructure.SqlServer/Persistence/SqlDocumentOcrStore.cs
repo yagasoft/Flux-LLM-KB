@@ -43,7 +43,9 @@ public sealed partial class SqlDocumentOcrStore(
             return DocumentOcrHandoffResult.Refused("document-ocr-content-hash-invalid");
         }
 
-        var miniTaskId = CreateMiniTaskId(request);
+        var identity = FormatHandoffIdentity(request.ParentJob.JobId.Value, request.ParentJob.PipelineRecordId.Value,
+            request.ParentJob.SourceRevision, request.RetainedSourceRevisionId.Value, request.ContentSha256, request.PageIndexes);
+        var miniTaskId = CreateMiniTaskId(identity);
         var requestedPagesJson = JsonSerializer.Serialize(request.PageIndexes, JsonOptions);
         if (StrictUtf8.GetByteCount(requestedPagesJson) > MaximumRequestedPagesJsonBytes)
         {
@@ -71,7 +73,7 @@ public sealed partial class SqlDocumentOcrStore(
                         PaddleOcrVlmRuntimeContract.ModelRuntimeKey,
                         PaddleOcrVlmRuntimeContract.SettingsFingerprint,
                         PaddleOcrVlmRuntimeContract.EstimatedDocumentBytes,
-                        CreateIdempotencyKey(request),
+                        CreateIdempotencyKey(identity),
                         miniTaskId),
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -582,19 +584,31 @@ public sealed partial class SqlDocumentOcrStore(
         string.Equals(existing.ModelRuntimeKey, PaddleOcrVlmRuntimeContract.ModelRuntimeKey, StringComparison.Ordinal) &&
         string.Equals(existing.SettingsFingerprint, PaddleOcrVlmRuntimeContract.SettingsFingerprint, StringComparison.Ordinal);
 
-    private static Guid CreateMiniTaskId(DocumentOcrHandoffRequest request) =>
-        CreateDeterministicGuid($"FluxKnowledge.DocumentOcrMiniTask.v1|{request.ParentJob.JobId.Value:N}|" +
-                                $"{request.ParentJob.PipelineRecordId.Value:N}|{request.ParentJob.SourceRevision}|" +
-                                $"{request.RetainedSourceRevisionId.Value:N}|{request.ContentSha256}|" +
-                                $"{string.Join(',', request.PageIndexes)}|{PaddleOcrVlmRuntimeContract.ModelRuntimeKey}|" +
-                                PaddleOcrVlmRuntimeContract.SettingsFingerprint);
+    private static string FormatHandoffIdentity(Guid jobId, Guid recordId, long revision, Guid childId, string contentHash, IReadOnlyList<int> pages) =>
+        $"{jobId:N}|{recordId:N}|{revision}|{childId:N}|{contentHash}|{string.Join(',', pages)}|" +
+        $"{PaddleOcrVlmRuntimeContract.ModelRuntimeKey}|{PaddleOcrVlmRuntimeContract.SettingsFingerprint}";
 
-    private static string CreateIdempotencyKey(DocumentOcrHandoffRequest request) =>
-        Convert.ToHexStringLower(SHA256.HashData(StrictUtf8.GetBytes(
-            $"FluxKnowledge.DocumentOcrHandoff.v1|{request.ParentJob.JobId.Value:N}|" +
-            $"{request.ParentJob.PipelineRecordId.Value:N}|{request.ParentJob.SourceRevision}|" +
-            $"{request.RetainedSourceRevisionId.Value:N}|{request.ContentSha256}|{string.Join(',', request.PageIndexes)}|" +
-            $"{PaddleOcrVlmRuntimeContract.ModelRuntimeKey}|{PaddleOcrVlmRuntimeContract.SettingsFingerprint}")));
+    private static Guid CreateMiniTaskId(string identity) =>
+        CreateDeterministicGuid($"FluxKnowledge.DocumentOcrMiniTask.v1|{identity}");
+
+    private static string CreateIdempotencyKey(string identity) =>
+        Convert.ToHexStringLower(SHA256.HashData(StrictUtf8.GetBytes($"FluxKnowledge.DocumentOcrHandoff.v1|{identity}")));
+
+    internal static bool HasExactHandoffIdentity(DocumentOcrRequestEntity request, GpuMiniTaskEntity task)
+    {
+        if (request.RequestedPageIndexesJson is not { Length: > 0 and <= MaximumRequestedPagesJsonBytes } json) return false;
+        try
+        {
+            // The original hand-off sorts the distinct, nonnegative indices.
+            if (JsonSerializer.Deserialize<int[]>(json) is not { Length: > 0 } pages || pages[0] < 0) return false;
+            for (var index = 1; index < pages.Length; index++)
+                if (pages[index] <= pages[index - 1]) return false;
+            var identity = FormatHandoffIdentity(request.ParentJobId, request.PipelineRecordId, request.SourceRevision,
+                request.RetainedSourceRevisionId, request.ContentSha256, pages);
+            return request.MiniTaskId == task.Id && task.Id == CreateMiniTaskId(identity) && task.IdempotencyKey == CreateIdempotencyKey(identity);
+        }
+        catch (JsonException) { return false; }
+    }
 
     private static Guid CreateDeterministicGuid(string value)
     {

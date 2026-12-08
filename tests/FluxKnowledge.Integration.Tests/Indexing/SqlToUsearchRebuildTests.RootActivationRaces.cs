@@ -1,5 +1,6 @@
 using System.Data.Common;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
 using FluxKnowledge.Integration.Tests.Support;
 using Microsoft.EntityFrameworkCore;
@@ -11,6 +12,74 @@ namespace FluxKnowledge.Integration.Tests.Indexing;
 
 public sealed partial class SqlToUsearchRebuildTests
 {
+    [NativeSqlServerTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Root_deletion_revalidates_the_sealed_candidate_and_membership_owner_before_cutover(bool canonical)
+    {
+        var observer = new BeforeRootActivationFence();
+        await using var environment = await PipelineEnvironment.CreateAsync(_fixture, "The independent owner remains searchable.",
+            segmented: true, configureServices: services => services.AddSingleton<IDbContextFactory<FluxKnowledgeDbContext>>(
+                new SegmentedSelectionScaleTests.MetadataFactory(_fixture.ConnectionString, observer)));
+        await environment.AddRetainedAndPumpAsync("This other retained source owns its own publication.");
+        var record = await environment.AddRetainedAndPumpAsync("The exact root proof is checked during deletion cutover.");
+        var operationId = Guid.NewGuid();
+        Guid rootId;
+        await using (var db = await environment.Factory.CreateDbContextAsync())
+        {
+            rootId = await (from pipeline in db.PipelineRecords
+                join revision in db.SourceRevisions on pipeline.SourceRevisionId equals revision.Id
+                where pipeline.Id == record select revision.SourceRootId).SingleAsync();
+            (await db.SourceRootConfigurations.SingleAsync(root => root.Id == rootId)).State = (int)SourceRootState.Deleting;
+            var state = await db.IndexState.SingleAsync();
+            state.CorpusVersion++;
+            var now = DateTimeOffset.UtcNow;
+            db.IndexProjectionChanges.Add(new() { CorpusEpoch = state.CorpusEpoch, CorpusVersion = state.CorpusVersion,
+                ScopeKind = 3, ScopeId = rootId, CreatedAtUtc = now });
+            db.SourceDeletionOperations.Add(new() { Id = operationId, SourceRootId = rootId, Phase = "accepted",
+                CreatedAtUtc = now, UpdatedAtUtc = now });
+            await db.SaveChangesAsync();
+        }
+
+        var store = new SqlSourceDeletionStore(environment.Factory, TimeProvider.System);
+        var first = Assert.IsType<SourceDeletionWorkItem>(await store.ClaimNextAsync(default));
+        Assert.Equal("rebuild-index", (await store.PurgeAsync(first, null, default)).Phase);
+        using var scope = environment.Services.CreateScope();
+        var publisher = scope.ServiceProvider.GetRequiredService<IIndexGenerationPublisher>();
+        var candidate = await publisher.BuildAndPlaceAsync(Guid.Empty, default);
+        var cutover = Assert.IsType<SourceDeletionWorkItem>(await store.ClaimNextAsync(default));
+        await using var check = await environment.Factory.CreateDbContextAsync();
+        var pointer = await check.IndexState.Select(state => state.ActiveIndexGenerationId).SingleAsync();
+        observer.Mutate = async () =>
+        {
+            await using var db = await environment.Factory.CreateDbContextAsync();
+            if (canonical)
+            {
+                var foreignOwner = await db.CurrentIndexMembers.Where(member => member.SourceRootId != rootId &&
+                    member.OwnerSourceRevisionId != null).Select(member => member.OwnerSourceRevisionId).FirstAsync();
+                await db.CurrentIndexMembers.Where(member => member.SourceRootId == rootId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(member => member.OwnerSourceRevisionId, foreignOwner));
+            }
+            else
+            {
+                await db.IndexPublicationCandidates.Where(value => value.Id == candidate.SegmentedCandidateId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(value => value.OwnerInstanceId, Guid.NewGuid()));
+            }
+        };
+
+        if (canonical)
+        {
+            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => store.PurgeAsync(cutover, candidate, default).AsTask());
+            Assert.Equal("segmented-refresh-proof-invalid", refusal.Message);
+        }
+        else
+            Assert.Equal("source-delete-index-candidate-stale", (await store.PurgeAsync(cutover, candidate, default)).ReasonCode);
+        Assert.True(observer.Mutated);
+        Assert.Equal(pointer, await check.IndexState.Select(state => state.ActiveIndexGenerationId).SingleAsync());
+        Assert.False(await check.SourceDeletionCleanupItems.AnyAsync(target => target.SourceDeletionOperationId == operationId));
+        await publisher.AbandonAsync(candidate, default);
+    }
+
     [NativeSqlServerTheory]
     [InlineData(false)]
     [InlineData(true)]

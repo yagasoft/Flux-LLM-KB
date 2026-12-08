@@ -45,6 +45,19 @@ public sealed class SourceJournalOperatorTests
     }
 
     [Fact]
+    public async Task A_direct_access_denial_identifies_the_indexer_identity()
+    {
+        var reader = new Reader { Error = new IOException("volume-access-denied") };
+        var journal = new SourceJournalOperator(new() { Enabled = true, ApprovedVolumes = [First] }, reader,
+            new WindowsSourceJournalVolumeInventory());
+
+        var result = await journal.ProbeAsync(First, default);
+
+        Assert.Contains("IIS worker identity", result.Message);
+        Assert.Null(result.JournalId);
+    }
+
+    [Fact]
     public void Proposal_binds_both_sets_and_identifies_all_roots_on_changed_volumes()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -1,6 +1,6 @@
 namespace FluxKnowledge.Web.Configuration;
 
-internal enum StagingHostMode { Run, Migrate, Cli, CandidateQuality, ExpandedGpu, PayloadReadiness, ExpandedGpuQualification, ExpandedGpuIndexing, IndexFixtureCleanup, NormalRuntime, CheckNormalRuntime, ModelWarmingTrial, JournalIis }
+internal enum StagingHostMode { Run, Migrate, Cli, CandidateQuality, ExpandedGpu, PayloadReadiness, ExpandedGpuQualification, ExpandedGpuIndexing, IndexFixtureCleanup, NormalRuntime, CheckNormalRuntime, ModelWarmingTrial, JournalIis, DirectJournalIis }
 
 internal static class StagingHostArguments
 {
@@ -26,9 +26,10 @@ internal static class StagingHostArguments
                 if (args[2] == "--expanded-gpu-indexing") return StagingHostMode.ExpandedGpuIndexing;
                 if (args[2] == "--payload-readiness") return StagingHostMode.PayloadReadiness;
                 if (args[2] == "--journal-iis") return StagingHostMode.JournalIis;
+                if (args[2] == "--direct-journal-iis") return StagingHostMode.DirectJournalIis;
             }
         }
-        throw new ArgumentException("Use --settings-file <owned Config\\staging.json> [--migrate | --model-warming-trial | --candidate-quality | --expanded-gpu | --expanded-gpu-qualification | --payload-readiness | --journal-iis | --cli <native command>].");
+        throw new ArgumentException("Use --settings-file <owned Config\\staging.json> [--migrate | --model-warming-trial | --candidate-quality | --expanded-gpu | --expanded-gpu-qualification | --payload-readiness | --journal-iis | --direct-journal-iis | --cli <native command>].");
     }
 
     internal static int RequireJournalIisPort(string? token, string? port, string? applicationPath, int dashboardPort)

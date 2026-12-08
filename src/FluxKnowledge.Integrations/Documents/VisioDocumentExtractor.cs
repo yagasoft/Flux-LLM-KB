@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -22,8 +23,13 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
     private const short SafeOpenFlags = 2 + 8 + 64 + 128 + 256 + 1024;
     private const short VisSectionProp = 243;
     private const string VisioProgId = "Visio.InvisibleApp";
+    private const int RpcCallRejected = unchecked((int)0x80010001);
+    private const int RpcServerCallRetryLater = unchecked((int)0x8001010A);
     private static readonly TimeSpan ActivationTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan OwnershipPropertyTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan OwnershipPropertyRetryDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan PrivateInputSharingRetryTimeout = TimeSpan.FromSeconds(3);
     private const string MutexName = "Global\\FluxKnowledge.VisioDocumentExtractor.v1";
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
@@ -97,8 +103,9 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
         }
         if (activated != control.Owned.Task)
         {
-            control.Cancel();
-            throw new RetainedProcessorException("visio-cleanup-unproven");
+            control.RequestStop();
+            control.ConfirmOwnedExit(TimeSpan.Zero);
+            throw CleanupUnproven("visio-native-activation-timeout");
         }
 
         var remaining = VisioDocumentPreflight.MaximumRunTime - elapsed.Elapsed;
@@ -111,11 +118,23 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             if (elapsed.Elapsed >= VisioDocumentPreflight.MaximumRunTime) throw new RetainedProcessorException("visio-document-timeout");
             return result;
         }
-        control.Cancel();
+        control.RequestStop();
         if (!control.ConfirmOwnedExit(CleanupTimeout))
         {
-            throw new RetainedProcessorException("visio-cleanup-unproven");
+            throw CleanupUnproven("visio-native-exit-unconfirmed");
         }
+        // Exit of the owned process is only part of cleanup. The STA still owns
+        // the guarded private input and must finish deleting it before recovery.
+        if (await Task.WhenAny(task, Task.Delay(CleanupTimeout, CancellationToken.None)).ConfigureAwait(false) != task)
+        {
+            throw CleanupUnproven("visio-native-sta-cleanup-timeout");
+        }
+        try { await task.ConfigureAwait(false); }
+        catch (RetainedProcessorException exception) when (exception.OutcomeCode != "visio-cleanup-unproven")
+        {
+            // A normal extraction failure means the STA finished native cleanup.
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         cancellationToken.ThrowIfCancellationRequested();
         throw new RetainedProcessorException("visio-document-timeout");
     }
@@ -130,15 +149,21 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             throw new RetainedProcessorException("visio-windows-interactive-session-required");
         }
         cancellationToken.ThrowIfCancellationRequested();
+        using var messageFilter = VisioComMessageFilter.Register(CancellationToken.None, () =>
+            control.IsInputPermitted && (!control.Owned.Task.IsCompleted || !cancellationToken.IsCancellationRequested));
         using var mutex = new Mutex(false, MutexName);
         if (!TryAcquire(mutex))
         {
             throw new RetainedProcessorException("visio-extractor-already-running");
         }
         dynamic? application = null;
+        dynamic? document = null;
         OwnedVisioLifetime? lifetime = null;
         PrivateInput? input = null;
         Exception? failure = null;
+        var activationAttempted = false;
+        var nativePhase = "visio-native-preactivation-failed";
+        var activationStarted = Stopwatch.GetTimestamp();
         try
         {
             var existing = SnapshotVisioPids();
@@ -148,11 +173,21 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             }
             var applicationType = Type.GetTypeFromProgID(VisioProgId)
                 ?? throw new RetainedProcessorException("visio-application-unavailable");
+            nativePhase = "visio-native-activation-failed";
+            activationAttempted = true;
             application = Activator.CreateInstance(applicationType)
                 ?? throw new RetainedProcessorException("visio-activation-failed");
 
-            var applicationProcessId = GetWindowsProcessIdFromWindowHandle(Convert.ToInt32(application.WindowHandle32));
-            var ownedProcess = FindExactlyOneNewVisioProcess(existing, applicationProcessId);
+            nativePhase = "visio-native-window-ownership-failed";
+            var remaining = ActivationTimeout - Stopwatch.GetElapsedTime(activationStarted);
+            // Even after cancellation, finish proving ownership of a launched
+            // process within the activation watchdog so it can be stopped safely.
+            var windowHandle = ReadWindowHandleWithStartupRetry(() => Convert.ToInt32(application.WindowHandle32),
+                remaining < OwnershipPropertyTimeout ? remaining : OwnershipPropertyTimeout, CancellationToken.None);
+            var applicationProcessId = GetWindowsProcessIdFromWindowHandle(windowHandle);
+            var ownedProcess = FindExactlyOneNewVisioProcess(existing, applicationProcessId,
+                ActivationTimeout - Stopwatch.GetElapsedTime(activationStarted));
+            nativePhase = "visio-native-process-attach-failed";
             try { lifetime = OwnedVisioLifetime.Attach(ownedProcess); } // Must happen before any document call.
             catch
             {
@@ -162,8 +197,10 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             control.SetLifetime(lifetime);
             if (!control.IsInputPermitted)
             {
-                throw new RetainedProcessorException("visio-cleanup-unproven");
+                throw new RetainedProcessorException("visio-document-timeout");
             }
+            cancellationToken.ThrowIfCancellationRequested();
+            nativePhase = "visio-document-extraction-failed";
             application.Visible = false;
             application.EventsEnabled = 0;
             if (Convert.ToBoolean(application.Visible) || Convert.ToInt16(application.EventsEnabled) != 0)
@@ -172,50 +209,34 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             }
 
             input = WritePrivateInput(retained.Bytes);
-            dynamic? document = null;
-            try
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!control.IsInputPermitted)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!control.IsInputPermitted)
-                {
-                    throw new RetainedProcessorException("visio-cleanup-unproven");
-                }
-                document = application.Documents.OpenEx(input.Path, SafeOpenFlags);
-                if (!Convert.ToBoolean(document.ReadOnly))
-                {
-                    throw new RetainedProcessorException("visio-document-not-readonly");
-                }
-                if (Convert.ToBoolean(document.MacrosEnabled))
-                    throw new RetainedProcessorException("visio-document-macros-enabled");
-                if (Count(document.DataRecordsets) != 0)
-                {
-                    throw new RetainedProcessorException("visio-document-data-connection-present");
-                }
+                throw new RetainedProcessorException("visio-document-timeout");
+            }
+            document = application.Documents.OpenEx(input.Path, SafeOpenFlags);
+            if (!Convert.ToBoolean(document.ReadOnly))
+            {
+                throw new RetainedProcessorException("visio-document-not-readonly");
+            }
+            if (Convert.ToBoolean(document.MacrosEnabled))
+                throw new RetainedProcessorException("visio-document-macros-enabled");
+            if (Count(document.DataRecordsets) != 0)
+            {
+                throw new RetainedProcessorException("visio-document-data-connection-present");
+            }
 
-                var started = Stopwatch.StartNew();
-                IReadOnlyList<VisioPageEvidence> pages = ReadPages(document, cancellationToken);
-                var provenance = VisioDocumentProvenance.Create(pages);
-                var peakPrivateBytes = CurrentPrivateBytes(lifetime);
-                return new VisioDocumentResult(
-                    provenance.Extraction,
-                    provenance.MetadataJson,
-                    provenance.ShapeCount,
-                    provenance.ConnectionCount,
-                    started.ElapsedMilliseconds,
-                    peakPrivateBytes);
-            }
-            finally
-            {
-                if (document is not null)
-                {
-                    try
-                    {
-                        document.Saved = true;
-                        document.Close();
-                    }
-                    finally { Release(document); }
-                }
-            }
+            var started = Stopwatch.StartNew();
+            IReadOnlyList<VisioPageEvidence> pages = ReadPages(document, cancellationToken);
+            var provenance = VisioDocumentProvenance.Create(pages);
+            var peakPrivateBytes = lifetime.GetPrivateBytes();
+            return new VisioDocumentResult(
+                provenance.Extraction,
+                provenance.MetadataJson,
+                provenance.ShapeCount,
+                provenance.ConnectionCount,
+                started.ElapsedMilliseconds,
+                peakPrivateBytes);
         }
         catch (RetainedProcessorException exception)
         {
@@ -224,49 +245,92 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
         }
         catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException and not StackOverflowException)
         {
-            failure = new RetainedProcessorException("visio-document-extraction-failed", innerException: exception);
+            failure = new RetainedProcessorException(nativePhase, innerException: exception);
             throw failure;
         }
         finally
         {
             try
             {
-                try
-                {
-                    if (application is not null)
+                CompleteNativeCleanup(activationAttempted,
+                    application is null ? null : () =>
                     {
-                        try { application.Quit(); }
-                        finally { Release(application); }
-                        application = null;
-                    }
-                }
-                catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
-                {
-                    failure ??= new RetainedProcessorException("visio-cleanup-unproven", innerException: exception);
-                }
-                finally
-                {
-                    var cleanupConfirmed = lifetime is not null && lifetime.CloseAndConfirmExit(CleanupTimeout);
-                    lifetime?.Dispose();
-                    if (!cleanupConfirmed)
-                    {
-                        throw new RetainedProcessorException("visio-cleanup-unproven", innerException: failure);
-                    }
-                    if (input is not null)
-                    {
-                        try { input.DisposeAndDelete(); }
-                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                        try
                         {
-                            throw new RetainedProcessorException("visio-cleanup-unproven", innerException: exception);
+                            // Never quit a process whose ownership was unproved.
+                            if (lifetime is not null) application.Quit();
                         }
-                    }
-                    if (failure is not null)
+                        finally { Release(application); }
+                    },
+                    lifetime is null ? null : () => lifetime.CloseAndConfirmExit(CleanupTimeout),
+                    input is null ? null : input.DisposeAndDelete, failure,
+                    closeDocument: document is null ? null : () =>
                     {
-                        throw failure;
-                    }
-                }
+                        try
+                        {
+                            document.Saved = true;
+                            document.Close();
+                        }
+                        finally { Release(document); }
+                    });
             }
-            finally { mutex.ReleaseMutex(); }
+            finally
+            {
+                lifetime?.Dispose();
+                mutex.ReleaseMutex();
+            }
+        }
+    }
+
+    internal static void CompleteNativeCleanup(bool activationAttempted, Action? endAutomation,
+        Func<bool>? closeAndConfirmExit, Action? deletePrivateInput, Exception? failure, Action? closeDocument = null)
+    {
+        if (!activationAttempted) return;
+        Exception? shutdownFailure = null;
+        try { closeDocument?.Invoke(); }
+        catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+        {
+            shutdownFailure = exception;
+        }
+        try { endAutomation?.Invoke(); }
+        catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+        {
+            shutdownFailure ??= exception;
+        }
+        if (closeAndConfirmExit is null)
+            throw new RetainedProcessorException("visio-cleanup-unproven",
+                innerException: failure ?? new RetainedProcessorException("visio-native-ownership-unconfirmed", innerException: shutdownFailure));
+        if (!closeAndConfirmExit())
+            throw CleanupUnproven("visio-native-exit-unconfirmed", shutdownFailure ?? failure);
+        try { deletePrivateInput?.Invoke(); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw CleanupUnproven("visio-private-input-cleanup-failed", exception);
+        }
+    }
+
+    private static RetainedProcessorException CleanupUnproven(string reason, Exception? inner = null) =>
+        new("visio-cleanup-unproven", innerException: new RetainedProcessorException(reason, innerException: inner));
+
+    internal static void DeletePrivateInputWithSharingRetry(Action deleteExactFile, TimeSpan retryFor)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                deleteExactFile();
+                return;
+            }
+            catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 32 })
+            {
+                // An external scanner can briefly deny DELETE after Visio has
+                // exited. Every retry must revalidate the held file identity.
+                var remaining = retryFor - Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) throw;
+                var delay = TimeSpan.FromMilliseconds(100);
+                Thread.Sleep(remaining < delay ? remaining : delay);
+            }
         }
     }
 
@@ -514,13 +578,35 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
         }
     }
 
-    private static Process FindExactlyOneNewVisioProcess(IReadOnlySet<int> before, int applicationProcessId)
+    internal static int ReadWindowHandleWithStartupRetry(Func<int> getWindowHandle, TimeSpan retryFor, CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { return getWindowHandle(); }
+            catch (COMException rejected) when (rejected.HResult is RpcCallRejected or RpcServerCallRetryLater)
+            {
+                // The first late-bound getter may query Visio's COM metadata while it
+                // starts. Repeat only the read-only ownership probe on the same object.
+                var remaining = retryFor - Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero)
+                    throw new RetainedProcessorException("visio-native-window-busy", innerException: rejected);
+                var delay = remaining < OwnershipPropertyRetryDelay ? remaining : OwnershipPropertyRetryDelay;
+                if (cancellationToken.WaitHandle.WaitOne(delay))
+                    cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    private static Process FindExactlyOneNewVisioProcess(IReadOnlySet<int> before, int applicationProcessId,
+        TimeSpan remaining)
     {
         if (applicationProcessId <= 0)
         {
             throw new RetainedProcessorException("visio-process-ownership-unproven");
         }
-        var deadline = Stopwatch.GetTimestamp() + (long)(ActivationTimeout.TotalSeconds * Stopwatch.Frequency);
+        var deadline = Stopwatch.GetTimestamp() + (long)(remaining.TotalSeconds * Stopwatch.Frequency);
         while (Stopwatch.GetTimestamp() < deadline)
         {
             var candidates = Process.GetProcessesByName("VISIO").Where(process => !before.Contains(process.Id)).ToArray();
@@ -560,18 +646,6 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
         finally { foreach (var process in processes) process.Dispose(); }
     }
 
-    private static long CurrentPrivateBytes(OwnedVisioLifetime lifetime)
-    {
-        try
-        {
-            return lifetime.GetPrivateBytes();
-        }
-        catch (InvalidOperationException)
-        {
-            throw new RetainedProcessorException("visio-cleanup-unproven");
-        }
-    }
-
     private static PrivateInput WritePrivateInput(byte[] bytes)
     {
         var directory = Path.Combine(Path.GetTempPath(), "FluxKnowledge", "visio-input", Guid.NewGuid().ToString("N"));
@@ -597,7 +671,7 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
         {
             file?.Dispose();
             parent.Dispose();
-            throw new RetainedProcessorException("visio-cleanup-unproven", innerException: exception);
+            throw CleanupUnproven("visio-private-input-preparation-failed", exception);
         }
     }
 
@@ -651,7 +725,7 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
 
         public void SetLifetime(OwnedVisioLifetime lifetime)
         {
-            _lifetime = lifetime;
+            Volatile.Write(ref _lifetime, lifetime);
             Owned.TrySetResult();
             if (!IsInputPermitted)
             {
@@ -659,14 +733,10 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             }
         }
 
-        public void Cancel()
-        {
-            Interlocked.Exchange(ref _cancelled, 1);
-            _lifetime?.CloseAndConfirmExit(CleanupTimeout);
-        }
+        public void RequestStop() => Interlocked.Exchange(ref _cancelled, 1);
 
         public bool ConfirmOwnedExit(TimeSpan timeout) =>
-            _lifetime is not null && _lifetime.CloseAndConfirmExit(timeout);
+            Volatile.Read(ref _lifetime)?.CloseAndConfirmExit(timeout) == true;
     }
 
     private sealed record VisioConnectionMap(IReadOnlyDictionary<int, (int? From, int? To)> Endpoints, int Count)
@@ -706,9 +776,12 @@ public sealed class VisioDocumentExtractor : IVisioDocumentExtractor
             handle.Dispose();
             try
             {
-                var deletion = new HandleRelativeNativeFileSystem().DeleteLiteralChildAsync(parent, name, identity)
-                    .AsTask().GetAwaiter().GetResult();
-                if (!deletion.Changed) throw new IOException("visio-private-input-cleanup-refused");
+                var fileSystem = new HandleRelativeNativeFileSystem();
+                DeletePrivateInputWithSharingRetry(() =>
+                {
+                    var deletion = fileSystem.DeleteLiteralChildAsync(parent, name, identity).AsTask().GetAwaiter().GetResult();
+                    if (!deletion.Changed) throw new IOException("visio-private-input-cleanup-refused");
+                }, PrivateInputSharingRetryTimeout);
             }
             finally { parent.Dispose(); }
             Directory.Delete(parent.CanonicalPath);

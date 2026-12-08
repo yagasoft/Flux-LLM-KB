@@ -179,3 +179,23 @@ vectors and root configuration all matched. The terminal structural branch and
 failed v1 Visio job remain immutable; the published v2 successor is additive.
 No root-wide scan, source recreation, watch-input write, model operation or OCR/PDF
 change occurred.
+
+## Explicit retry after settled extraction failure
+
+The trusted-local Visio command accepts a single retry of an exact
+`visio-document-extraction-failed` job. Use the current owner revision and input
+SHA-256 together with the failed job ID, its lease generation and the current
+source-root configuration revision.
+
+```powershell
+FluxKnowledge.Cli documents run-visio --source-revision <owner-revision> --expected-input-sha256 <sha256> --expected-processor-fingerprint phase-6-vsdx-retained-visio-v2 --failed-job <job-id> --expected-job-lease-generation <generation> --expected-root-configuration-revision <revision>
+```
+
+The command requires the ordinary interactive Visio lock and current source
+admission. A deployment hold or active corpus rebuild blocks the retry.
+It checks the recorded terminal failure and the completed delivery
+without an extraction artefact. A successful request advances the existing
+child activity to one new pipeline revision and preserves the old job and
+delivery for diagnosis. The companion can take over the newly queued work if
+the command stops after committing. Repeating the old job binding returns
+`visio-terminal-retry-not-eligible`.

@@ -306,7 +306,10 @@ public sealed class SourceRootProjectionReader(
                 value.Capabilities[0].ProcessorVersion,
                 value.Capabilities[0].ProcessorFingerprint))
             .ToArray();
-        var files = ProjectFiles(root.CanonicalPath, revisions, activities, terminalBlockedBranches, terminalAttempts, publications, logicalStates);
+        var unconfirmedReasons = summary.Files.Where(file => file.Category == "Unconfirmed")
+            .ToDictionary(file => file.SourceRevisionId, file => file.Reason);
+        var files = ProjectFiles(root.CanonicalPath, revisions, activities, terminalBlockedBranches, terminalAttempts, publications,
+            logicalStates, unconfirmedReasons);
         // Use the same current logical file projection as the table: derived OCR failures belong to
         // their source file, and completed/superseded work must not remain in current issue counts.
         var processingIssues = SourceIssuePresentation.GroupCurrentFiles(files);
@@ -563,6 +566,16 @@ public sealed class SourceRootProjectionReader(
                 Reason: state.Reason));
         }
         var unconfirmed = UnconfirmedRevisionIds(knownFiles);
+        var inventoried = unconfirmed.Count == 0 ? [] : await (
+            from entry in context.SourceInventoryEntries.AsNoTracking()
+            join scan in context.SourceRootScanStates.AsNoTracking() on entry.SourceRootId equals scan.SourceRootId
+            join root in context.SourceRootConfigurations.AsNoTracking() on entry.SourceRootId equals root.Id
+            where entry.SourceRevisionId != null && unconfirmed.Contains(entry.SourceRevisionId.Value) &&
+                rootIds.Contains(entry.SourceRootId) && !entry.IsDirectory && !entry.IsAncestor &&
+                entry.LastVerifiedAtUtc != null && entry.BaselineEpoch == scan.BaselineEpoch
+            select new { Id = entry.SourceRevisionId!.Value, entry.SourceRootId, entry.RelativePath, RootPath = root.CanonicalPath })
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        var inventoryByRevision = inventoried.ToLookup(entry => entry.Id);
         var represented = rows.Select(row => row.SourceRevisionId).ToHashSet();
         rows.AddRange(knownFiles.Where(file => !represented.Contains(file.Id)).Select(file =>
         {
@@ -575,9 +588,14 @@ public sealed class SourceRootProjectionReader(
         var statesByRevision = rows.GroupBy(row => row.SourceRevisionId).ToDictionary(g => g.Key, g => g.ToArray());
         var filesByRoot = knownFiles.GroupBy(FileBindingKey).Select(bindings =>
         {
-            var file = bindings.First();
-            var stateRows = statesByRevision[file.Id];
             var provisional = bindings.Any(binding => unconfirmed.Contains(binding.Id));
+            var currentBindings = provisional ? bindings.Where(binding => binding.OriginKind == 0 &&
+                inventoryByRevision[binding.Id].Any(entry => entry.SourceRootId == binding.SourceRootId &&
+                    string.Equals(Path.GetRelativePath(entry.RootPath, binding.CanonicalPath), entry.RelativePath,
+                        StringComparison.OrdinalIgnoreCase))).Take(2).ToArray() : [];
+            var inventoryConfirmed = currentBindings.Length == 1;
+            var file = inventoryConfirmed ? currentBindings[0] : bindings.First();
+            var stateRows = statesByRevision[file.Id];
             var state = ClassifyRevision(stateRows);
             var branch = logicalStates.TryGetValue(file.Id, out var logical) ? logical.BranchId
                 : stateRows.Select(row => row.PublicationBranchId).FirstOrDefault(id => id != null);
@@ -605,11 +623,16 @@ public sealed class SourceRootProjectionReader(
                     _ => false
                 }).Select(row => row.Reason).Where(reason => !string.IsNullOrWhiteSpace(reason))
                 .Select(reason => reason!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-            var reason = provisional ? "source-revision-binding-unconfirmed" : logical is not null ? logical.Reason
+            var reason = provisional ? inventoryConfirmed && relevantReasons.Length > 0
+                    ? string.Join("; ", relevantReasons) : "source-revision-binding-unconfirmed" : logical is not null ? logical.Reason
                 : relevantReasons.Length > 0 ? string.Join("; ", relevantReasons) : null;
             return new SourceLogicalFileState(file.SourceRootId, file.Id, file.CanonicalPath, file.ArchivePath,
                 category, reason, provisional ? null : branch, stateRows.Max(row => row.PublishedAtUtc), file.Classification)
             {
+                RevisionDetails = provisional ? (bindings.Any(binding => binding.Id != file.Id &&
+                        statesByRevision[binding.Id].Any(row => row.PublishedPipelineRecordId != null))
+                    ? "More than one revision is recorded for this source binding. Another revision has a publication."
+                    : "More than one revision is recorded for this source binding.") : null,
                 MetadataIndexed = !provisional && (logical?.PublishedPipelineRecordId != null ||
                     stateRows.Any(row => row.PublishedPipelineRecordId != null && row.PublishedOriginKind == 3)),
                 RecordedReasons = provisional ? [] : logical?.Reason is { } logicalReason ? [logicalReason] : relevantReasons
@@ -712,7 +735,8 @@ public sealed class SourceRootProjectionReader(
         IReadOnlyList<TerminalProcessorBranchRow> terminalBlockedBranches,
         IReadOnlyList<SourceProcessorAttemptRow> terminalAttempts,
         IReadOnlyDictionary<Guid, DocumentPublicationRow> publications,
-        IReadOnlyDictionary<Guid, LogicalOwnerStateRow> logicalStates)
+        IReadOnlyDictionary<Guid, LogicalOwnerStateRow> logicalStates,
+        IReadOnlyDictionary<Guid, string?> unconfirmedReasons)
     {
         var unconfirmed = UnconfirmedRevisionIds(revisions);
         return revisions.Where(revision => revision.OriginKind is not (2 or 3)).GroupBy(FileBindingKey).Select(bindings =>
@@ -736,7 +760,8 @@ public sealed class SourceRootProjectionReader(
             {
                 var path = RelativePath(rootCanonicalPath, revision.CanonicalPath);
                 return ProjectFile(Path.GetFileName(path), path, revision.Classification, "Unconfirmed",
-                    "source-revision-binding-unconfirmed", null);
+                    bindings.Select(binding => unconfirmedReasons.GetValueOrDefault(binding.Id)).FirstOrDefault(reason => reason != null)
+                        ?? "source-revision-binding-unconfirmed", null);
             }
             logicalStates.TryGetValue(revision.Id, out var logicalState);
             if (publications.TryGetValue(revision.Id, out var publication))
@@ -1279,6 +1304,7 @@ internal sealed record SourceLogicalFileState(Guid SourceRootId, Guid SourceRevi
     string? ArchivePath, string Category, string? Reason, Guid? SelectedBranchId, DateTimeOffset? PublishedAtUtc,
     string Classification = "")
 {
+    internal string? RevisionDetails { get; init; }
     internal IReadOnlyList<string> RecordedReasons { get; init; } = [];
     internal bool MetadataIndexed { get; init; }
 }

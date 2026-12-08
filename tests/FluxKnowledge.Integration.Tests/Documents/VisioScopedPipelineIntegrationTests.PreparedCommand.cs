@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Application.Pipeline;
@@ -69,6 +70,56 @@ public sealed partial class VisioScopedPipelineIntegrationTests
                 "interactive-visio-guard", DateTimeOffset.UtcNow.AddSeconds(1), TimeSpan.FromMinutes(12), default));
         }
         finally { Directory.Delete(path, recursive: true); }
+    }
+
+    [NativeSqlServerTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Explicit_Visio_command_discards_extraction_if_the_claimed_branch_generation_changes(bool prepareInCommand)
+    {
+        var path = Path.Combine(Environment.GetEnvironmentVariable(NativeSqlServerFixture.FileRootEnvironmentVariable) ??
+            Path.GetTempPath(), "visio-command-generation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(path);
+        try
+        {
+            var unpreparedPackage = prepareInCommand ? CreateSafeVisioPackage() : null;
+            var (request, _) = await SeedDiscoveredVisioAsync(path, unpreparedPackage);
+            var factory = SqlTestData.CreateFactory(fixture);
+            var extractor = new ChangingCliVisioExtractor(factory, request);
+            using var output = new StringWriter();
+
+            var exitCode = await VisioDocumentCommand.ExecuteAsync(request, factory,
+                new PreparedVisioReader(request.ExpectedInputSha256, unpreparedPackage), extractor, output, default, path);
+
+            Assert.Equal(1, exitCode);
+            Assert.Contains("visio-source-binding-changed", output.ToString(), StringComparison.Ordinal);
+            await using var check = await factory.CreateDbContextAsync();
+            Assert.Empty(await check.Artifacts.ToListAsync());
+            var job = Assert.Single(await check.Jobs.ToListAsync());
+            Assert.Equal(PipelineOperations.ExtractVisio, job.Operation);
+            Assert.Equal((int)PublicJobState.WorkerQueued, job.PublicState);
+            Assert.Null(job.LeaseOwner);
+            var dispatch = Assert.Single(await check.OutboxMessages.ToListAsync());
+            Assert.Null(dispatch.DispatchedAtUtc);
+            Assert.Null(dispatch.LeaseOwner);
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    private sealed class ChangingCliVisioExtractor(IDbContextFactory<FluxKnowledgeDbContext> factory, DocumentReprocessRequest request)
+        : IVisioDocumentExtractor
+    {
+        public string? GetUnavailableReason() => null;
+
+        public async ValueTask<VisioDocumentResult> ExtractAsync(RetainedSourceBytes retained, CancellationToken cancellationToken)
+        {
+            await using var context = await factory.CreateDbContextAsync(cancellationToken);
+            var changed = await context.SourceProcessorBranches.Where(row => row.SourceRevisionId == request.SourceRevisionId.Value &&
+                row.ProcessorFingerprint == request.ExpectedProcessorFingerprint && row.State == (int)RetainedProcessorBranchState.Completed)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.LeaseGeneration, row => row.LeaseGeneration + 1), cancellationToken);
+            Assert.Equal(1, changed);
+            return await new PreparedVisioExtractor().ExtractAsync(retained, cancellationToken);
+        }
     }
 
     [NativeSqlServerTheory]
@@ -231,31 +282,46 @@ public sealed partial class VisioScopedPipelineIntegrationTests
         Assert.Null((await check.OutboxMessages.SingleAsync()).DispatchedAtUtc);
     }
 
-    private async Task<(DocumentReprocessRequest Request, Guid BranchId)> SeedDiscoveredVisioAsync(string path)
+    private static byte[] CreateSafeVisioPackage()
     {
-        var (request, predecessor) = await SeedAsync(RetainedProcessorBranchState.Blocked, path);
+        using var stream = new MemoryStream();
+        using (var package = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using var document = new StreamWriter(package.CreateEntry("visio/document.xml").Open());
+            document.Write("<VisioDocument xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\" />");
+        }
+        return stream.ToArray();
+    }
+
+    private async Task<(DocumentReprocessRequest Request, Guid BranchId)> SeedDiscoveredVisioAsync(string path, byte[]? unpreparedPackage = null)
+    {
+        var (request, predecessor) = await SeedAsync(RetainedProcessorBranchState.Blocked, path, retainedBytes: unpreparedPackage);
         var factory = SqlTestData.CreateFactory(fixture);
-        var branchId = await CompleteCurrentPreparationAsync(request, factory);
-        await File.WriteAllBytesAsync(Path.Combine(path, "public.vsdx"), [1, 2, 3, 4]);
+        var branchId = unpreparedPackage is null ? await CompleteCurrentPreparationAsync(request, factory) : predecessor;
+        await File.WriteAllBytesAsync(Path.Combine(path, "public.vsdx"), unpreparedPackage ?? [1, 2, 3, 4]);
         using var authority = PhysicalFileIdentity.OpenDirectoryLease(path);
         await using var db = await factory.CreateDbContextAsync();
         var owner = await db.SourceRevisions.SingleAsync(x => x.Id == request.SourceRevisionId.Value);
         var root = await db.SourceRootConfigurations.SingleAsync(x => x.Id == owner.SourceRootId);
         root.HealthEvidenceJson = JsonSerializer.Serialize(new { physicalIdentity = new { authority.Identity.IdentityFingerprint } });
-        // Ordinary discovery has no terminal structural predecessor or legacy supersession relation.
-        await db.SourceActivityRelations.ExecuteDeleteAsync();
-        var previous = await db.SourceProcessorBranches.SingleAsync(x => x.Id == predecessor);
-        var previousActivity = previous.SourceActivityId;
-        db.SourceProcessorBranches.Remove(previous);
-        db.SourceActivities.Remove(await db.SourceActivities.SingleAsync(x => x.Id == previousActivity));
+        if (unpreparedPackage is null)
+        {
+            // Ordinary discovery has no terminal structural predecessor or legacy supersession relation.
+            await db.SourceActivityRelations.ExecuteDeleteAsync();
+            var previous = await db.SourceProcessorBranches.SingleAsync(x => x.Id == predecessor);
+            db.SourceProcessorBranches.Remove(previous);
+            db.SourceActivities.Remove(await db.SourceActivities.SingleAsync(x => x.Id == previous.SourceActivityId));
+        }
         await db.SaveChangesAsync();
         return (request, branchId);
     }
 
-    private sealed class PreparedVisioReader(string hash) : IRetainedSourceReader
+    private sealed class PreparedVisioReader(string hash, byte[]? input = null) : IRetainedSourceReader
     {
+        private readonly byte[] bytes = input ?? [1, 2, 3, 4];
+
         public ValueTask<RetainedSourceBytes> ReadBytesAsync(SourceRevisionId id, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(new RetainedSourceBytes(id, [1, 2, 3, 4], hash, 4));
+            ValueTask.FromResult(new RetainedSourceBytes(id, bytes, hash, bytes.LongLength));
         public ValueTask<Utf8FileSource> ReadUtf8Async(SourceRevisionId id, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("Visio must use the retained byte input.");
     }

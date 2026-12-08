@@ -64,8 +64,16 @@ public sealed partial class SourceJournalStoreIntegrationTests(NativeSqlServerFi
         }
     }
 
-    [NativeSqlServerFact]
-    public async Task Unresolved_volume_records_preserve_the_cursor_without_invalidating_root_metadata_or_queuing_recapture()
+    [NativeSqlServerTheory]
+    [InlineData(0u, false, false)]
+    [InlineData(0x100u, false, true)]
+    [InlineData(0x200u, false, true)]
+    [InlineData(0x1000u, false, true)]
+    [InlineData(0x2000u, false, true)]
+    [InlineData(0x10000u, false, true)]
+    [InlineData(0x100000u, false, false)]
+    [InlineData(0x100000u, true, true)]
+    public async Task Unresolved_volume_records_advance_the_cursor_but_only_namespace_evidence_marks_a_gap(uint reason, bool isDirectory, bool marksGap)
     {
         var rootId = Guid.NewGuid();
         var volume = $@"\\?\Volume{{{Guid.NewGuid()}}}\";
@@ -88,8 +96,12 @@ public sealed partial class SourceJournalStoreIntegrationTests(NativeSqlServerFi
             for (var index = 0; index < 5; index++)
             {
                 var claim = Assert.IsType<JournalReadClaim>(await store.ClaimVolumeAsync(volume, clock.Now, true, default));
+                var first = claim.Cursor.NextUsn;
+                var secondReason = index == 2 ? 0x80000000u | reason : 0x80000000u;
                 await store.AcceptAsync(claim, new(claim.Cursor, claim.Cursor with { NextUsn = claim.Cursor.NextUsn + 100 },
-                    [new(claim.Cursor.NextUsn + 1, (100 + index).ToString("X16"), "0000000000009999", "unresolved.txt", 1, false)]), default);
+                    [new(first + 1, (first + 1).ToString("X16"), "0000000000009999", "writing.txt", 1, false),
+                     new(first + 2, (first + 2).ToString("X16"), "0000000000009999", "closing", secondReason, isDirectory),
+                     new(first + 3, (first + 3).ToString("X16"), "0000000000009999", "metadata.txt", 0x8000, false)]), default);
                 clock.Now += TimeSpan.FromMinutes(1);
             }
             await using var verify = factory.CreateDbContext();
@@ -98,7 +110,7 @@ public sealed partial class SourceJournalStoreIntegrationTests(NativeSqlServerFi
             Assert.Equal(7, state.RecoveryGeneration);
             Assert.False(state.RecoveryRequired);
             Assert.Equal(0, state.NamespaceGeneration);
-            Assert.Equal(600, state.UnresolvedThroughUsn);
+            Assert.Equal(marksGap ? 400L : (long?)null, state.UnresolvedThroughUsn);
             Assert.Empty(await verify.SourcePendingChanges.Where(x => x.SourceRootId == rootId).ToArrayAsync());
             Assert.False(await verify.SourceScanRequests.AnyAsync(x => x.SourceRootId == rootId));
             Assert.Equal(600, (await verify.SourceVolumeJournalCheckpoints.SingleAsync(x => x.VolumeIdentity == volume)).NextUsn);

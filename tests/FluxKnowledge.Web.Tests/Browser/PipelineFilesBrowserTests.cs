@@ -35,7 +35,10 @@ public sealed class PipelineFilesBrowserTests
                     Permissions = ["clipboard-read", "clipboard-write"] });
                 var errors = new List<string>();
                 page.PageError += (_, message) => errors.Add(message);
-                page.Console += (_, message) => { if (message.Type is "error" or "warning") errors.Add(message.Text); };
+                page.Console += (_, message) =>
+                {
+                    if (message.Type is "error" or "warning") errors.Add($"{message.Location} {message.Text}");
+                };
                 await page.GotoAsync(host.BaseAddress.AbsoluteUri, new() { WaitUntil = WaitUntilState.NetworkIdle });
                 await page.EvaluateAsync("zoom => document.body.style.zoom = zoom", viewport.Zoom.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 Assert.Equal(host.BaseAddress.AbsoluteUri, page.Url);
@@ -105,7 +108,7 @@ public sealed class PipelineFilesBrowserTests
                 await Assertions.Expect(explorer).ToBeHiddenAsync();
                 await Assertions.Expect(page.Locator(".pipeline-file-explorer")).Not.ToContainTextAsync("file-25.txt");
                 Assert.True(await page.EvaluateAsync<bool>("document.documentElement.scrollWidth <= window.innerWidth"));
-                Assert.Empty(errors);
+                Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
                 var screenshots = Environment.GetEnvironmentVariable("FLUXKNOWLEDGE_PIPELINE_SCREENSHOTS");
                 if (!string.IsNullOrWhiteSpace(screenshots))
                 {

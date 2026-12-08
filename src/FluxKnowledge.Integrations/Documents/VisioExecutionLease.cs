@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Application.Operations;
 using FluxKnowledge.Application.Ports;
@@ -41,6 +42,10 @@ public sealed class VisioExecutionLease : IVisioDocumentExtractor, IDisposable
                 throw new RetainedProcessorException(changedReason);
             }
             return lease;
+        }
+        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 32 })
+        {
+            throw new RetainedProcessorException("visio-execution-gate-busy", innerException: exception);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

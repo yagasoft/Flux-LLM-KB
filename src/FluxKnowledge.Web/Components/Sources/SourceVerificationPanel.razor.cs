@@ -50,6 +50,9 @@ public partial class SourceVerificationPanel
     private Task RetryAsync() => _state.RetryAsync();
     private static bool HasMeasuredLag(SourceIncrementalStatus scan) => scan.HasJournalCheckpoint &&
         scan.JournalUnavailableSinceUtc is null && scan.Mode is "Journal" or "JournalPartial";
+    private static string NamespaceCoverage(SourceIncrementalStatus scan) => scan.HasCurrentFallbackMetadataCoverage
+        ? "Covered by the latest metadata scan"
+        : scan.NamespaceComplete ? "Complete" : "Metadata reconciliation pending";
     private static string Coverage(string mode) => mode switch
     {
         "JournalPartial" => "Partial journal coverage",

@@ -21,9 +21,15 @@ public sealed record PipelineJobClassification(PipelineWorkState State, string R
 
 public static class PipelineActivityClassifier
 {
+    internal const string VisioCleanupUnproven = "visio-cleanup-unproven";
+    internal const string VisioCleanupMessage = "Visio extraction is held while cleanup is verified.";
+
     public static PipelineJobClassification Classify(PipelineJobEvidence evidence)
     {
         ArgumentNullException.ThrowIfNull(evidence);
+        if (!evidence.HasActiveGpu && evidence.PublicState == PublicJobState.WorkerProcessing &&
+            evidence.Reason == VisioCleanupUnproven)
+            return new(PipelineWorkState.Attention, VisioCleanupMessage);
         if (evidence.HasActiveGpu || evidence.PublicState == PublicJobState.WorkerProcessing && evidence.HasWorkerLease)
             return new(PipelineWorkState.Running, evidence.IsHistorical ? "Processing a previous revision." : "Execution ownership confirmed.");
         if (evidence.RemovalCleanupBlocker == 1)

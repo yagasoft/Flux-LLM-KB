@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Security.Cryptography;
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Application.Gpu;
@@ -13,6 +14,7 @@ using FluxKnowledge.Domain.Pipeline;
 using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Search;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -23,7 +25,11 @@ public sealed partial class SqlToUsearchRebuildTests
     [NativeSqlServerFact]
     public async Task Segmented_source_deletion_activates_a_survivor_manifest_before_draining_owned_membership()
     {
-        await using var environment = await PipelineEnvironment.CreateAsync(_fixture, "The independent source must remain searchable after root deletion.", segmented: true);
+        var proofReads = new DeletionRootProofReads();
+        await using var environment = await PipelineEnvironment.CreateAsync(_fixture,
+            "The independent source must remain searchable after root deletion.", segmented: true,
+            configureServices: services => services.AddSingleton<IDbContextFactory<FluxKnowledgeDbContext>>(
+                new SegmentedSelectionScaleTests.MetadataFactory(_fixture.ConnectionString, proofReads)));
         var originalControl = await environment.ActiveGenerationAsync();
         var deleting = await environment.AddRetainedAndPumpAsync("This retained source is removed through the durable source deletion pipeline.");
         var old = await environment.ActiveGenerationAsync();
@@ -40,6 +46,12 @@ public sealed partial class SqlToUsearchRebuildTests
         var controlRetirement = await retirement.MarkManifestAsync(originalControl.Id, Guid.NewGuid(), CancellationToken.None);
         Assert.Empty(controlRetirement.Segments); // The older mixed manifest still references this segment.
         Assert.True(await retirement.TryReclaimManifestAsync(originalControl.Id, controlRetirement.OperationId, CancellationToken.None));
+        var controlVector = await context.CurrentIndexMembers.Where(member => member.SourceRootId == null)
+            .Select(member => member.VectorId).SingleAsync();
+        var beforePadding = await context.Vectors.MaxAsync(vector => vector.VectorId);
+        await SegmentedSelectionScaleTests.SeedUnrelatedAsync(context, controlVector, 34_000, unpublished: true);
+        Assert.Equal(34_000, await context.Vectors.Where(vector => vector.VectorId > beforePadding)
+            .ExecuteUpdateAsync(update => update.SetProperty(vector => vector.IsDeleted, true)));
         var rootId = await (from record in context.PipelineRecords join revision in context.SourceRevisions on record.SourceRevisionId equals revision.Id
             where record.Id == deleting select revision.SourceRootId).SingleAsync();
         var root = await context.SourceRootConfigurations.SingleAsync(value => value.Id == rootId);
@@ -62,9 +74,20 @@ public sealed partial class SqlToUsearchRebuildTests
         using var scope = environment.Services.CreateScope();
         var candidate = await scope.ServiceProvider.GetRequiredService<IIndexGenerationPublisher>().BuildAndPlaceAsync(Guid.Empty, CancellationToken.None);
         var rebuild = Assert.IsType<SourceDeletionWorkItem>(await store.ClaimNextAsync(CancellationToken.None));
+        proofReads.Armed = true;
         var outcome = await store.PurgeAsync(rebuild, candidate, CancellationToken.None);
+        proofReads.Armed = false;
         Assert.Null(outcome.ReasonCode);
         Assert.Equal("cleanup-memberships", outcome.Phase);
+        Assert.True(proofReads.StagedPagesBeforeFence >= 2);
+        Assert.True(proofReads.Windows[0] > 0);
+        Assert.True(proofReads.Windows[1] >= 3);
+        Assert.Equal(1, proofReads.EligibilityMaps);
+        await scope.ServiceProvider.GetRequiredService<IIndexGenerationPublisher>().AbandonAsync(candidate, CancellationToken.None);
+        Assert.False(await context.IndexCandidateMembers.AnyAsync(member => member.CandidateId == candidate.SegmentedCandidateId));
+        var replay = await store.PurgeAsync(rebuild, candidate with { SegmentedCandidateId = Guid.NewGuid() }, CancellationToken.None);
+        Assert.Equal("cleanup-memberships", replay.Phase);
+        Assert.Null(replay.ReasonCode);
         Assert.Equal(1, preparation.Count);
         await AssertSegmentedOracleAsync(environment);
         Assert.True(await context.Vectors.AnyAsync(value => value.IsDeleted));
@@ -91,6 +114,38 @@ public sealed partial class SqlToUsearchRebuildTests
         Assert.Equal(1, (await context.IndexSegments.AsNoTracking().SingleAsync(value => value.Id == unrelatedSegment.Id)).State);
         Assert.True(File.Exists(Path.Combine(unrelatedSegment.DirectoryPath, "index.usearch")));
         await AssertSegmentedOracleAsync(environment);
+    }
+
+    private sealed class DeletionRootProofReads : DbCommandInterceptor
+    {
+        public bool Armed { get; set; }
+        private bool FenceReached { get; set; }
+        public int StagedPagesBeforeFence { get; private set; }
+        public int[] Windows { get; } = [0, 0];
+        public int EligibilityMaps { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (!Armed) return ValueTask.FromResult(result);
+            if (command.CommandText.Contains("[IndexState]", StringComparison.Ordinal) &&
+                command.CommandText.Contains("UPDLOCK", StringComparison.Ordinal))
+                FenceReached = true;
+            if (!FenceReached && command.CommandText.Contains("FROM [IndexCandidateMembers]", StringComparison.Ordinal) &&
+                command.CommandText.Contains("ORDER BY", StringComparison.Ordinal))
+                StagedPagesBeforeFence++;
+            if (command.Parameters.Contains("@rootProofPhase"))
+                Windows[(int)command.Parameters["@rootProofPhase"].Value!]++;
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && command.CommandText.Contains("INSERT #RootEligibleArtifacts", StringComparison.Ordinal))
+                EligibilityMaps++;
+            return ValueTask.FromResult(result);
+        }
     }
 
     [NativeSqlServerTheory]

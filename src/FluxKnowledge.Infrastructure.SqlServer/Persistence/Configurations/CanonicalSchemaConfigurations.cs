@@ -274,9 +274,12 @@ public sealed class PipelineRecordConfiguration : IEntityTypeConfiguration<Pipel
 {
     public void Configure(EntityTypeBuilder<PipelineRecordEntity> builder)
     {
-        builder.ToTable(
-            "PipelineRecords",
-            table => table.HasCheckConstraint("CK_PipelineRecords_ContentHash", SchemaConfiguration.Sha256Check));
+        builder.ToTable("PipelineRecords", table =>
+        {
+            table.HasCheckConstraint("CK_PipelineRecords_ContentHash", SchemaConfiguration.Sha256Check);
+            table.HasCheckConstraint("CK_PipelineRecords_CheckpointSuperseded",
+                "[CheckpointSupersededAtUtc] IS NULL OR ([IsDeleted] = 1 AND [SourceRevisionId] IS NOT NULL)");
+        });
         builder.HasKey(entity => entity.Id);
         builder.Property(entity => entity.Id).ValueGeneratedNever();
         SchemaConfiguration.ConfigureHash(builder.Property(entity => entity.ContentHash));
@@ -286,7 +289,8 @@ public sealed class PipelineRecordConfiguration : IEntityTypeConfiguration<Pipel
         SchemaConfiguration.ConfigureRowVersion(builder.Property(entity => entity.RowVersion));
         builder.HasAlternateKey(entity => new { entity.Id, entity.Revision });
         builder.HasIndex(entity => new { entity.SourceIdentityId, entity.Revision }).IsUnique();
-        builder.HasIndex(entity => entity.SourceRevisionId).IsUnique().HasFilter("[SourceRevisionId] IS NOT NULL");
+        builder.HasIndex(entity => entity.SourceRevisionId).IsUnique()
+            .HasFilter("[SourceRevisionId] IS NOT NULL AND [CheckpointSupersededAtUtc] IS NULL");
         SchemaConfiguration.ConfigureImmutableAfterInsert(builder.Property(entity => entity.SourceRevisionId));
         builder.HasOne(entity => entity.SourceIdentity)
             .WithMany()
@@ -1268,6 +1272,10 @@ public sealed class SourceRevisionConfiguration : IEntityTypeConfiguration<Sourc
         SchemaConfiguration.ConfigureImmutableAfterInsert(builder.Property(entity => entity.DiscoveryEvidenceJson));
         builder.HasIndex(entity => new { entity.SourceRootId, entity.StableSourceIdentity, entity.Revision }).IsUnique();
         builder.HasIndex(entity => new { entity.SourceRootId, entity.CanonicalPathFingerprint, entity.ContentSha256 }).IsUnique();
+        builder.HasIndex(entity => new { entity.SourceRootId, entity.Id })
+            .HasDatabaseName("IX_SourceRevisions_SuppressedPhysical")
+            .HasFilter("[OriginKind] = 0 AND [SuppressedAtUtc] IS NOT NULL")
+            .IncludeProperties(entity => entity.SuppressedAtUtc);
         builder.HasOne(entity => entity.SourceRoot).WithMany().HasForeignKey(entity => entity.SourceRootId).OnDelete(DeleteBehavior.Restrict);
         builder.HasOne(entity => entity.ParentSourceRevision).WithMany().HasForeignKey(entity => entity.ParentSourceRevisionId).OnDelete(DeleteBehavior.Restrict);
     }

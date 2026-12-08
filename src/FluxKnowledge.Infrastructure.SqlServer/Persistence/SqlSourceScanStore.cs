@@ -144,7 +144,9 @@ public sealed partial class SqlSourceScanStore(
         var selectionChanged = false;
         var returnedAfterRemoval = authoritativePhysicalCapture && revision is not null &&
             (revision.SuppressedAtUtc is not null || revision.CurrentDiscoveryEvidenceJson == WithdrawnDiscoveryEvidence) &&
-            file.Classification.IsAccepted;
+            revision.Classification == file.Classification.Classification.ToString();
+        var returnAwaitingCleanup = returnedAfterRemoval && revision!.SuppressedAtUtc is not null &&
+            await SqlSourceWorkRecovery.HasOutstandingSourceExecutionAsync(context, revision.Id, cancellationToken).ConfigureAwait(false);
         var selectionScopes = new List<IndexAffectedScope>();
         if (revision is null)
         {
@@ -161,7 +163,8 @@ public sealed partial class SqlSourceScanStore(
             context.SourceRevisions.Add(revision);
             eventType = revisions.Count == 0 ? "source.added" : "source.updated";
         }
-        else if (revision.SuppressedAtUtc is not null && currentGitRoot is null)
+        else if (revision.SuppressedAtUtc is not null && currentGitRoot is null && receipt is not null &&
+            !returnAwaitingCleanup && (returnedAfterRemoval || currentPhysicalRoot is null && sourceRoot.PhysicalIdentityFingerprint is null))
         {
             selectionChanged = true;
             selectionScopes.Add(new(3, revision.SourceRootId));
@@ -245,14 +248,21 @@ public sealed partial class SqlSourceScanStore(
                 OperatorEventAppender.Add(context, OperatorEventDraft.SourceRemoved(sourceRoot.Id.Value, previous.Id,
                     $"source:{previous.Id:N}", new { revision = previous.Revision, reason = "superseded-by-verified-physical-capture" }));
             }
-            // This is explanatory observation, not reusable persisted authority.
+            // Broad metadata uncertainty that existed before a verified return
+            // is not evidence against that particular file. Preserve its
+            // generation on later captures and never cover a newer signal.
+            var pendingGeneration = SqlSourceWorkRecovery.ReadPendingCaptureGeneration(revision.CurrentDiscoveryEvidenceJson);
+            if (returnedAfterRemoval)
+                pendingGeneration = await context.SourcePendingChanges.Where(row => row.SourceRootId == sourceRoot.Id.Value &&
+                        row.RelativePath == "." && row.ReasonFlags == SourcePendingReasons.NamespaceMetadata)
+                    .Select(row => (long?)row.Generation).MaxAsync(cancellationToken).ConfigureAwait(false) ?? 0;
             revision.CurrentDiscoveryEvidenceJson = JsonSerializer.Serialize(new
             {
                 kind = "verified-physical-capture", sourceRevisionId = revision.Id,
                 configurationRevision = currentPhysicalRoot!.ConfigurationRevision,
                 scanRequestId = file.ScanOwnership!.RequestId.Value, leaseGeneration = file.ScanOwnership.Lease.Generation,
                 rootIdentityFingerprint = file.SourcePath!.RootIdentityFingerprint, file.StableSourceIdentity,
-                file.ContentSha256, file.ByteLength, file.LastWriteAtUtc, observedAt
+                file.ContentSha256, file.ByteLength, file.LastWriteAtUtc, observedAt, pendingGeneration, returnAwaitingCleanup
             });
         }
 
@@ -536,7 +546,7 @@ public sealed partial class SqlSourceScanStore(
         await LockControlRangesAsync(context, cancellationToken).ConfigureAwait(false);
         await CreateDueRecurringRequestsAsync(context, nowUtc, cancellationToken).ConfigureAwait(false);
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        var candidate = await context.SourceScanJobs
+        var eligibleJobs = context.SourceScanJobs
             .Include(value => value.SourceScanRequest).ThenInclude(value => value.SourceRoot)
             .Where(value => (value.State == (int)SourceScanJobState.Pending ||
                     (value.State == (int)SourceScanJobState.Running && value.LeaseExpiresAtUtc <= nowUtc)) &&
@@ -550,8 +560,28 @@ public sealed partial class SqlSourceScanStore(
                         other.State == (int)SourceScanJobState.Running && other.LeaseExpiresAtUtc > nowUtc) &&
                 (value.LeaseExpiresAtUtc == null || value.LeaseExpiresAtUtc <= nowUtc))
             .OrderBy(value => value.SourceScanRequest.RequestKind == SqlSourceVerificationStore.RequestKind)
-            .ThenBy(value => value.DueAtUtc).ThenBy(value => value.Id)
-            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            .ThenBy(value => value.DueAtUtc).ThenBy(value => value.Id);
+        SourceScanJobEntity? candidate;
+        while ((candidate = await eligibleJobs.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false)) is not null &&
+               candidate.SourceScanRequest.RequestKind == SqlSourceIncrementalState.EarlyReconciliationRequestKind)
+        {
+            var earlyRoot = candidate.SourceScanRequest.SourceRoot;
+            var earlyState = await context.SourceRootScanStates.SingleOrDefaultAsync(x => x.SourceRootId == earlyRoot.Id, cancellationToken).ConfigureAwait(false);
+            var current = sourceJournalOptions is { Enabled: true } && earlyState is not null &&
+                earlyState.EarlyReconciliationRequestId == candidate.SourceScanRequestId &&
+                SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(earlyRoot, earlyState.PolicyFingerprint) &&
+                sourceJournalOptions.ApprovedVolumes.Contains(earlyState.VolumeIdentity, StringComparer.OrdinalIgnoreCase);
+            if (current && candidate.AttemptCount < SqlSourceIncrementalState.EarlyReconciliationMaximumAttempts) break;
+            candidate.State = (int)SourceScanJobState.Failed;
+            candidate.SourceScanRequest.State = (int)SourceScanRequestState.Failed;
+            candidate.Reason = current ? "SourceEarlyReconciliationLeaseAttemptsExhausted" : "SourceEarlyReconciliationSuperseded";
+            candidate.LeaseOwner = null;
+            candidate.LeaseExpiresAtUtc = null;
+            candidate.UpdatedAtUtc = nowUtc;
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await CreateDueRecurringRequestsAsync(context, nowUtc, cancellationToken).ConfigureAwait(false);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
         if (candidate is null)
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -662,12 +692,16 @@ public sealed partial class SqlSourceScanStore(
             await OwnsRootScanAsync(context, root.Id, new(claim.ScanRequest.Id,
                 new(claim.ControlJobId, claim.LeaseOwner, claim.LeaseGeneration)), now, cancellationToken).ConfigureAwait(false)
             ? job.LeaseExpiresAtUtc : null;
-        job.State = failureReason is null ? (int)SourceScanJobState.Completed : (int)SourceScanJobState.Pending;
+        var exhausted = failureReason is not null && request.RequestKind == SqlSourceIncrementalState.EarlyReconciliationRequestKind &&
+            job.AttemptCount >= SqlSourceIncrementalState.EarlyReconciliationMaximumAttempts;
+        job.State = failureReason is null ? (int)SourceScanJobState.Completed :
+            exhausted ? (int)SourceScanJobState.Failed : (int)SourceScanJobState.Pending;
         job.Reason = failureReason;
         job.LeaseOwner = null;
         job.LeaseExpiresAtUtc = null;
         job.UpdatedAtUtc = now;
-        request.State = failureReason is null ? (int)SourceScanRequestState.Completed : (int)SourceScanRequestState.Released;
+        request.State = failureReason is null ? (int)SourceScanRequestState.Completed :
+            exhausted ? (int)SourceScanRequestState.Failed : (int)SourceScanRequestState.Released;
         if (!verification)
         {
             request.DiscoveredFileCount = result.DiscoveredCount;
@@ -680,7 +714,7 @@ public sealed partial class SqlSourceScanStore(
                 root.LastScanEvidenceJson = JsonSerializer.Serialize(new { result.DiscoveredCount, result.IndexedCount, result.DeferredCount, result.BlockedCount, failureReason });
             root.UpdatedAtUtc = now;
         }
-        if (failureReason is not null)
+        if (failureReason is not null && !exhausted)
         {
             job.DueAtUtc = now.AddMinutes(1);
         }
@@ -704,19 +738,40 @@ public sealed partial class SqlSourceScanStore(
         }
     }
 
-    private static async Task CreateDueRecurringRequestsAsync(
+    private async Task CreateDueRecurringRequestsAsync(
         FluxKnowledgeDbContext context,
         DateTimeOffset nowUtc,
         CancellationToken cancellationToken)
     {
-        var roots = await context.SourceRootConfigurations
-            .Where(root => root.State == (int)SourceRootState.Enabled &&
-                (root.LastScanCompletedAtUtc == null || root.LastScanCompletedAtUtc.Value.AddSeconds(root.ReconciliationCadenceSeconds) <= nowUtc ||
-                 root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
-                 context.SourceRootScanStates.Any(state => state.SourceRootId == root.Id && state.AncestorReconciliationDueAtUtc <= nowUtc)))
+        var allowedVolumes = sourceJournalOptions is { Enabled: true } ? sourceJournalOptions.ApprovedVolumes : [];
+        var followUpCutoff = nowUtc.AddMinutes(-SqlSourceIncrementalState.ReconciliationCooldownMinutes);
+        var due = await (from root in context.SourceRootConfigurations
+            join state in context.SourceRootScanStates on root.Id equals state.SourceRootId into states
+            from state in states.DefaultIfEmpty()
+            where root.State == (int)SourceRootState.Enabled
+            let weeklyAnchor = state.WeeklyReconciliationAnchorAtUtc ?? state.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc
+            let weekly = weeklyAnchor == null || weeklyAnchor.Value.AddSeconds(root.ReconciliationCadenceSeconds) <= nowUtc
+            let ancestor = root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
+                state.AncestorReconciliationDueAtUtc <= nowUtc
+            let early = root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
+                state.EarlyReconciliationRequestId == null && state.EarlyReconciliationDueAtUtc <= nowUtc &&
+                !state.RecoveryRequired && (state.Mode == "Journal" || state.Mode == "JournalPartial") &&
+                allowedVolumes.Contains(state.VolumeIdentity)
+            let followUp = root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
+                state.EarlyReconciliationRequestId != null && state.WeeklyReconciliationAnchorAtUtc != null &&
+                state.Mode == "JournalPartial" && !state.NamespaceComplete && !state.RecoveryRequired &&
+                state.UnresolvedThroughUsn <= state.CoveredUsn && state.LastNamespaceCoverageAtUtc == state.LastReconciliationAtUtc &&
+                state.LastNamespaceCoverageAtUtc <= followUpCutoff && state.LastNamespaceCoverageGeneration == state.NamespaceGeneration &&
+                allowedVolumes.Contains(state.VolumeIdentity)
+            where weekly || ancestor || early || followUp
+            select new { Root = root, state.PolicyFingerprint, Weekly = weekly, Ancestor = ancestor, Early = early, FollowUp = followUp })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var root in roots)
+        foreach (var item in due)
         {
+            var root = item.Root;
+            var early = !item.Weekly && !item.Ancestor;
+            var currentEarly = item.Early && SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(root, item.PolicyFingerprint);
+            if (early && !currentEarly && !item.FollowUp) continue;
             var hasActive = await context.SourceScanRequests.AnyAsync(request => request.SourceRootId == root.Id && request.RequestKind != SqlSourceVerificationStore.RequestKind &&
                 (request.State == (int)SourceScanRequestState.Held ||
                     request.State == (int)SourceScanRequestState.Released ||
@@ -727,13 +782,25 @@ public sealed partial class SqlSourceScanStore(
                 continue;
             }
 
+            var state = currentEarly || early
+                ? await context.SourceRootScanStates.SingleAsync(x => x.SourceRootId == root.Id, cancellationToken).ConfigureAwait(false)
+                : null;
+            var followUp = early && !currentEarly &&
+                await SqlSourceIncrementalState.ReadEarlyFollowUpDueAsync(context, root, state!, cancellationToken).ConfigureAwait(false) <= nowUtc;
+            if (early && !followUp && (!currentEarly ||
+                !await SqlSourceIncrementalState.HasEarlyRequestBudgetAsync(context, root, state!, cancellationToken).ConfigureAwait(false)))
+                continue;
+
             var requestId = Guid.NewGuid();
+            // A concurrent weekly or ancestor sweep covers the same scope and
+            // consumes the opportunity even if the gap survives its completion.
+            if (currentEarly || followUp) state!.EarlyReconciliationRequestId = requestId;
             context.SourceScanRequests.Add(new SourceScanRequestEntity
             {
                 Id = requestId,
                 SourceRootId = root.Id,
-                RequestKind = 1,
-                RequestedBy = "reconciliation",
+                RequestKind = early ? SqlSourceIncrementalState.EarlyReconciliationRequestKind : 1,
+                RequestedBy = early ? "early-reconciliation" : "reconciliation",
                 RequestedAtUtc = nowUtc,
                 IsReleased = true,
                 ReleasedAtUtc = nowUtc,

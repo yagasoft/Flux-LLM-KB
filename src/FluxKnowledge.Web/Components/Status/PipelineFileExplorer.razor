@@ -126,6 +126,9 @@
                     }
                     @if (file.Category is "Blocked" or "Failed" or "Deferred" or "Unconfirmed")
                     {
+                        @if (file.RevisionDetails is not null && file.Reason != "source-revision-binding-unconfirmed" ||
+                            file.Reason == "document-ocr-withdrawn-without-result")
+                        { <p><strong>@FileAttentionIssue.Label(file.Reason)</strong></p> }
                         <p>@file.NextAction</p>
                         <p><a href="@($"/sources/{file.SourceRootId:D}")">Review source settings and scan status</a></p>
                         @if (ActionsEnabled && IsAvailableForReconciliation(file))
@@ -153,7 +156,9 @@
                     }
                     @if (!string.IsNullOrWhiteSpace(file.Reason))
                     {
-                        <details><summary>Recorded reason</summary><p>@file.Reason</p></details>
+                        <details><summary>Recorded reason</summary><p>@file.Reason</p>
+                            @if (file.RevisionDetails is { } revisionDetails) { <p>@revisionDetails</p> }
+                        </details>
                     }
                     @if (ActionsEnabled && CanInspectRetainedRecovery(file))
                     {

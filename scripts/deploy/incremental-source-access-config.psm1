@@ -172,4 +172,115 @@ function New-SourceJournalConfigurationChange {
         BeforeHash=(Get-SourceAccessConfigurationHash $before);AfterHash=(Get-SourceAccessConfigurationHash $after);
         Enabled=(!$Disable);OptionsSha256=$ExpectedOptionsSha256.ToUpperInvariant();Attempted=$false;RollbackVerified=$true}
 }
-Export-ModuleMember -Function New-SourceAccessConfigurationChange,New-SourceJournalConfigurationChange,Set-SourceAccessConfigurationChange,Assert-SourceAccessConfigurationChange,Restore-SourceAccessConfigurationChange,ConvertFrom-UniqueConfigurationJson,Get-SourceAccessConfigurationBytes
+function New-SourceJournalDirectConfigurationChange {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedBeforeSha256)
+
+    $before=Get-SourceAccessConfigurationBytes $Path
+    $beforeHash=Get-SourceAccessConfigurationHash $before
+    if ($beforeHash -cne $ExpectedBeforeSha256.ToUpperInvariant()) {throw 'direct-journal-configuration-predecessor-changed'}
+    $configuration=ConvertFrom-UniqueConfigurationJson $before
+    $journal=$configuration['SourceJournal']; $access=$configuration['SourceAccess']
+    if ($journal -isnot [Collections.IDictionary] -or $journal['Enabled'] -isnot [bool] -or !$journal['Enabled'] -or
+        $journal['PipeName'] -isnot [string] -or $journal['PipeName'] -cnotmatch '^FluxKnowledge\.SourceJournal\.[A-Za-z0-9.-]+$' -or
+        $access -isnot [Collections.IDictionary] -or $access['Enabled'] -isnot [bool] -or !$access['Enabled'] -or
+        $access['PipeName'] -isnot [string] -or $access['PipeName'] -cnotmatch '^FluxKnowledge\.SourceAccess\.[A-Za-z0-9.-]+$') {
+        throw 'direct-journal-configuration-predecessor-invalid'
+    }
+    $null=Get-ApprovedJournalVolumeSet $journal['ApprovedVolumes']
+    $operator=$configuration['SourceJournalAllowlistOperator']
+    if ($null -ne $operator -and $operator -isnot [Collections.IDictionary]) {throw 'direct-journal-configuration-operator-invalid'}
+
+    $journalPipe=$journal['PipeName']; $repairPipe=$access['PipeName']
+    $operatorOrigin=if($null -ne $operator){$operator['Origin']}
+    $journal.Remove('PipeName')
+    $access['Enabled']=$false
+    $access.Remove('PipeName')
+    if ($null -ne $operator) {$operator.Remove('Origin')}
+
+    $after=[Text.UTF8Encoding]::new($false).GetBytes(($configuration|ConvertTo-Json -Depth 100))
+    [pscustomobject]@{Path=[IO.Path]::GetFullPath($Path);Before=$before;After=$after;BeforeHash=$beforeHash;
+        AfterHash=(Get-SourceAccessConfigurationHash $after);ApprovedVolumes=@($journal['ApprovedVolumes']);
+        PriorJournalPipe=$journalPipe;PriorRepairPipe=$repairPipe;PriorOperatorOrigin=$operatorOrigin;
+        BeforePermissionsSha256=(Get-DirectConfigurationPermissionsHash (Get-Acl -LiteralPath $Path));
+        Attempted=$false;RollbackVerified=$true}
+}
+
+function Assert-DirectConfigurationBackupPath($Change,[string]$BackupPath) {
+    $backup=[IO.Path]::GetFullPath($BackupPath)
+    if ([IO.Path]::GetDirectoryName($backup) -ine [IO.Path]::GetDirectoryName($Change.Path) -or $backup -ieq $Change.Path) {
+        throw 'direct-journal-configuration-backup-path-invalid'
+    }
+    $backup
+}
+
+function Get-DirectConfigurationPermissions($Acl) {
+    $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(),0)
+    # NTFS may mark the same inherited DACL auto-inherited after ReplaceFile.
+    # The owner, group, protection, ACEs and audit flags must still match.
+    $flags=$descriptor.ControlFlags -band (-bnot [Security.AccessControl.ControlFlags]::DiscretionaryAclAutoInherited)
+    $normalized=[Security.AccessControl.RawSecurityDescriptor]::new($flags,$descriptor.Owner,$descriptor.Group,
+        $descriptor.SystemAcl,$descriptor.DiscretionaryAcl)
+    $normalized.GetSddlForm([Security.AccessControl.AccessControlSections]::All)
+}
+
+function Get-DirectConfigurationPermissionsHash($Acl) {
+    Get-SourceAccessConfigurationHash ([Text.Encoding]::UTF8.GetBytes((Get-DirectConfigurationPermissions $Acl)))
+}
+
+function Set-SourceJournalDirectConfigurationChange {
+    param([Parameter(Mandatory)]$Change,[Parameter(Mandatory)][string]$BackupPath)
+    $backup=Assert-DirectConfigurationBackupPath $Change $BackupPath
+    if (Test-Path -LiteralPath $backup) {throw 'direct-journal-configuration-backup-exists'}
+    Assert-SourceAccessConfigurationChange $Change -Original
+    $temporary=$Change.Path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+    $previousAcl=Get-Acl -LiteralPath $Change.Path
+    if ((Get-DirectConfigurationPermissionsHash $previousAcl) -cne $Change.BeforePermissionsSha256) {
+        throw 'direct-journal-configuration-permissions-changed'
+    }
+    $file=[IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($temporary),[IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,
+        $previousAcl)
+    try {
+        try { $file.Write($Change.After); $file.Flush($true) } finally { $file.Dispose() }
+        Assert-SourceAccessConfigurationChange $Change -Original
+        $Change.Attempted=$true
+        $Change.RollbackVerified=$false
+        [IO.File]::Replace($temporary,$Change.Path,$backup)
+        if ((Get-SourceAccessConfigurationHash (Get-SourceAccessConfigurationBytes $backup)) -cne $Change.BeforeHash) {
+            throw 'direct-journal-configuration-backup-unconfirmed'
+        }
+        if ((Get-DirectConfigurationPermissionsHash (Get-Acl -LiteralPath $Change.Path)) -cne $Change.BeforePermissionsSha256) {
+            throw 'direct-journal-configuration-permissions-changed'
+        }
+        Assert-SourceAccessConfigurationChange $Change
+    } finally {
+        if (Test-Path -LiteralPath $temporary) {[IO.File]::Delete($temporary)}
+    }
+}
+
+function Restore-SourceJournalDirectConfigurationChange {
+    param([Parameter(Mandatory)]$Change,[Parameter(Mandatory)][string]$BackupPath)
+    $backup=Assert-DirectConfigurationBackupPath $Change $BackupPath
+    $current=Get-SourceAccessConfigurationHash (Get-SourceAccessConfigurationBytes $Change.Path)
+    if ($current -cne $Change.BeforeHash) {
+        Assert-SourceAccessConfigurationChange $Change
+        if ((Get-SourceAccessConfigurationHash (Get-SourceAccessConfigurationBytes $backup)) -cne $Change.BeforeHash) {
+            throw 'direct-journal-configuration-backup-unconfirmed'
+        }
+        $failed=$backup+'.candidate'
+        if (Test-Path -LiteralPath $failed) {throw 'direct-journal-configuration-rollback-already-attempted'}
+        if ((Get-DirectConfigurationPermissionsHash (Get-Acl -LiteralPath $backup)) -cne $Change.BeforePermissionsSha256) {
+            throw 'direct-journal-configuration-permissions-changed'
+        }
+        [IO.File]::Replace($backup,$Change.Path,$failed)
+    }
+    Assert-SourceAccessConfigurationChange $Change -Original
+    if ((Get-DirectConfigurationPermissionsHash (Get-Acl -LiteralPath $Change.Path)) -cne $Change.BeforePermissionsSha256) {
+        throw 'direct-journal-configuration-permissions-changed'
+    }
+    $Change.RollbackVerified=$true
+}
+
+Export-ModuleMember -Function New-SourceAccessConfigurationChange,New-SourceJournalConfigurationChange,New-SourceJournalDirectConfigurationChange,Set-SourceJournalDirectConfigurationChange,Restore-SourceJournalDirectConfigurationChange,Set-SourceAccessConfigurationChange,Assert-SourceAccessConfigurationChange,Restore-SourceAccessConfigurationChange,ConvertFrom-UniqueConfigurationJson,Get-SourceAccessConfigurationBytes

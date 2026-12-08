@@ -1,4 +1,5 @@
 using FluxKnowledge.Application.Contracts;
+using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Domain.Gpu;
 using FluxKnowledge.Domain.Jobs;
 using FluxKnowledge.Domain.Pipeline;
@@ -42,15 +43,26 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
             .Select(file => file.SourceRevisionId).ToHashSet();
         var failedJobs = currentJobs.Where(job => job.PublicState == (int)PublicJobState.Failed &&
                 job.LogicalSourceRevisionId is { } owner && eligibilityTargets.Contains(owner) && !job.HasActiveGpu && !job.HasWaitingGpu)
-            .Select(job => job.Id).ToArray();
+            .Select(job => job.Id).ToHashSet();
         // A failed parent can still have an admitted GPU task whose ownership
         // could not be confirmed. Treat the exact task as unsettled until it leaves Active.
-        var unsettledRows = failedJobs.Length == 0 ? [] : await context.GpuMiniTasks.AsNoTracking()
+        var unsettledRows = failedJobs.Count == 0 ? [] : await context.GpuMiniTasks.AsNoTracking()
             .Where(task => task.ParentJobId != null && failedJobs.Contains(task.ParentJobId.Value) &&
                 task.ExecutionState == (int)GpuMiniTaskExecutionState.Active)
             .Select(task => new { JobId = task.ParentJobId!.Value, task.SourceRevision }).Distinct()
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
         var unsettledGpu = unsettledRows.Select(row => (row.JobId, row.SourceRevision)).ToHashSet();
+        var retiredJobs = currentJobs.Where(job => job.Reason == "source-removed" && failedJobs.Contains(job.Id))
+            .Select(job => job.Id).ToArray();
+        var retiredOcr = retiredJobs.Length == 0 ? [] : await context.DocumentOcrRequests.AsNoTracking()
+            .Where(request => retiredJobs.Contains(request.ParentJobId) && request.RecoveryReason == "document-ocr-source-withdrawn" &&
+                request.ExecutionPhase == (int)DocumentOcrExecutionPhase.Settled &&
+                request.ResultJson == null && request.ResultDigest == null)
+            .Select(request => new { request.ParentJobId, request.PipelineRecordId, request.SourceRevision })
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        var settled = retiredOcr.Select(request => (request.ParentJobId, request.PipelineRecordId, request.SourceRevision)).ToHashSet();
+        var statusJobs = currentJobs.Where(job => settled.Contains((job.Id, job.PipelineRecordId, job.SourceRevision)))
+            .Select(job => job.Id).ToHashSet();
         var selected = sources.Values.SelectMany(s => s.SelectedBranches).Distinct().ToArray();
         var processors = selected.Length == 0 ? [] : await context.SourceProcessorBranches.AsNoTracking()
             .Where(b => selected.Contains(b.Id) && (b.State == 0 || b.State == 1))
@@ -99,7 +111,7 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
                 new Microsoft.Data.SqlClient.SqlParameter("@ownedGpuTasks", System.Data.SqlDbType.NVarChar, -1)
                     { Value = gpuEvidence.OwnedTasksJson }).ToArrayAsync(cancellationToken).ConfigureAwait(false)
             : [];
-        var projected = Project(files, currentJobs, processors, ocr, lifecycles, unsettledGpu)
+        var projected = Project(files, currentJobs, processors, ocr, lifecycles, unsettledGpu, statusJobs)
             .Select(sample => sample with { File = sample.File with
                 { SourceName = names.GetValueOrDefault(sample.File.SourceRootId) ?? "Source binding unavailable" } }).ToArray();
         return await FileAttentionPreferences.ApplyAsync(context, projected, cancellationToken).ConfigureAwait(false);
@@ -108,7 +120,8 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
     internal static IReadOnlyList<PipelineFileSample> Project(IReadOnlyList<SourceLogicalFileState> files,
         IReadOnlyList<PipelineJobActivityRow> jobs, IReadOnlyList<PipelineFileProcessorRow> processors,
         IReadOnlyList<PipelineFileOcrRow> ocr, IReadOnlyDictionary<Guid, string> lifecycles,
-        IReadOnlySet<(Guid JobId, long SourceRevision)>? unsettledGpu = null)
+        IReadOnlySet<(Guid JobId, long SourceRevision)>? unsettledGpu = null,
+        IReadOnlySet<Guid>? retiredOcrJobs = null)
     {
         var jobsByFile = jobs.Where(j => !j.IsHistorical && j.MatchesSelectedFileBranch && j.Stage == j.CurrentStage && j.LogicalSourceRevisionId != null)
             .GroupBy(j => j.LogicalSourceRevisionId!.Value).ToDictionary(g => g.Key, g => g.ToArray());
@@ -119,6 +132,7 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
             var current = file.Category is "Pending" or "Failed" or "Blocked" or "Deferred"
                 ? jobsByFile.GetValueOrDefault(file.SourceRevisionId) ?? [] : [];
             var selected = PipelineFilePresentation.SelectJob(current);
+            var returnedOcr = selected is not null && retiredOcrJobs?.Contains(selected.Id) == true;
             var demands = current.Where(_ => file.Category == "Pending").Select(j => ocrByRecord.GetValueOrDefault((j.PipelineRecordId, j.SourceRevision)))
                 .Where(o => o is not null).Select(o => o!).DistinctBy(o => o.PipelineRecordId).ToArray();
             var requiresOcr = demands.Length > 0;
@@ -163,6 +177,7 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
             var jobItems = current.OrderBy(j => j.Stage).ThenBy(j => j.Id).Select(j => new PipelineFileJob(j.Id,
                 j.PipelineRecordId, ((PipelineStage)j.Stage).ToString(), PipelineFilePresentation.WorkState(j),
                 j.Reason ?? PipelineFilePresentation.Classify(j).Reason, j.AttemptStartedAtUtc)).ToArray();
+            if (returnedOcr && reason == "source-removed") reason = "document-ocr-withdrawn-without-result";
             var recordedReasons = file.RecordedReasons.Count > 0 ? file.RecordedReasons :
                 (file.Reason ?? selected?.Reason) is { } recorded ? [recorded] : [];
             var canIgnore = file.Category is "Blocked" or "Failed" or "Deferred" &&
@@ -172,9 +187,11 @@ internal sealed record PipelineFileSample(PipelineFileItem File, bool RequiresOc
                     !job.HasWorkerLease && !job.HasActiveGpu && !job.HasUncertainGpu && !job.HasReadyGpu && !job.HasWaitingGpu &&
                     unsettledGpu?.Contains((job.Id, job.SourceRevision)) != true);
             return new PipelineFileSample(new(file.SourceRootId, file.SourceRevisionId, "", file.FullPath,
-                file.ArchivePath, file.Category, stage, state, reason, PipelineFilePresentation.NextAction(file.Reason ?? selected?.Reason),
+                file.ArchivePath, file.Category, stage, state, reason, PipelineFilePresentation.NextAction(
+                    returnedOcr ? reason : file.Reason ?? selected?.Reason),
                 jobItems, [])
                 {
+                    RevisionDetails = file.RevisionDetails,
                     MetadataIndexed = file.MetadataIndexed,
                     CanIgnore = canIgnore,
                     IsBinaryIssue = canIgnore && FileAttentionIssue.IsBinary(file.Classification, recordedReasons)

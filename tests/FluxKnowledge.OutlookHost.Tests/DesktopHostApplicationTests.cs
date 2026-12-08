@@ -2,6 +2,7 @@ using FluxKnowledge.Application.Contracts;
 using FluxKnowledge.OutlookHost;
 using Xunit;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Application.Sources;
 
 namespace FluxKnowledge.OutlookHost.Tests;
 
@@ -22,10 +23,10 @@ public sealed class DesktopHostApplicationTests
 
     private sealed class UnavailableVisioRunner(List<string> order) : IPendingVisioDocumentRunner
     {
-        public ValueTask<bool> RunOneAsync(CancellationToken ct)
+        public ValueTask<string> RunOneAsync(CancellationToken ct)
         {
             order.Add("visio-read");
-            return ValueTask.FromException<bool>(new DatabaseStartupUnavailableException(2));
+            return ValueTask.FromException<string>(new DatabaseStartupUnavailableException(2));
         }
     }
     private sealed class Factory(IOutlookHostApplication application) : IOutlookHostApplicationFactory
@@ -46,15 +47,84 @@ public sealed class DesktopHostApplicationTests
         var result = await application.RunOnceAsync(CancellationToken.None);
 
         Assert.Equal(["visio", "outlook"], order);
-        Assert.Equal(processed ? OutlookHostExitReason.Completed : OutlookHostExitReason.NoDurableWork, result.Reason);
+        Assert.Equal(OutlookHostExitReason.NoDurableWork, result.Reason);
     }
 
-    private sealed class RecordingVisioRunner(List<string> order, bool processed) : IPendingVisioDocumentRunner
+    [Theory]
+    [InlineData("visio-registration-unavailable")]
+    [InlineData("visio-cleanup-unproven")]
+    [InlineData("visio-existing-session-refused")]
+    [InlineData("visio-extractor-already-running")]
+    public async Task Scheduled_desktop_run_still_processes_Outlook_after_a_Visio_failure_or_contention(string reason)
     {
-        public ValueTask<bool> RunOneAsync(CancellationToken cancellationToken)
+        var order = new List<string>();
+        await using var application = new DesktopHostApplication(
+            new RefusedVisioRunner(order, reason),
+            new RecordingOutlookApplication(order, OutlookHostExitReason.Completed));
+
+        var result = await application.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(["visio", "outlook"], order);
+        Assert.Equal(OutlookHostExitReason.Completed, result.Reason);
+    }
+
+    [Fact]
+    public async Task Scheduled_desktop_run_reports_Visio_completion_and_Outlook_no_work_separately()
+    {
+        var order = new List<string>();
+        using var resultOutput = new StringWriter();
+        await using var application = new DesktopHostApplication(
+            new RecordingVisioRunner(order, true),
+            new RecordingOutlookApplication(order, OutlookHostExitReason.NoDurableWork), outcomeOutput: resultOutput);
+
+        var result = await application.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(OutlookHostExitReason.NoDurableWork, result.Reason);
+        var lines = resultOutput.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        Assert.Collection(lines,
+            line =>
+            {
+                using var outcome = System.Text.Json.JsonDocument.Parse(line);
+                Assert.Equal("visio", outcome.RootElement.GetProperty("workload").GetString());
+                Assert.Equal("visio-extracted", outcome.RootElement.GetProperty("outcomeCode").GetString());
+            },
+            line =>
+            {
+                using var outcome = System.Text.Json.JsonDocument.Parse(line);
+                Assert.Equal("outlook", outcome.RootElement.GetProperty("workload").GetString());
+                Assert.Equal("NoDurableWork", outcome.RootElement.GetProperty("outcomeCode").GetString());
+            });
+    }
+
+    [Fact]
+    public async Task Scheduled_desktop_run_propagates_cancellation_before_Outlook()
+    {
+        var order = new List<string>();
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await using var application = new DesktopHostApplication(
+            new RefusedVisioRunner(order, "visio-cleanup-unproven"),
+            new RecordingOutlookApplication(order, OutlookHostExitReason.Completed));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => application.RunOnceAsync(cancelled.Token).AsTask());
+
+        Assert.Empty(order);
+    }
+
+    private sealed class RefusedVisioRunner(List<string> order, string reason) : IPendingVisioDocumentRunner
+    {
+        public ValueTask<string> RunOneAsync(CancellationToken cancellationToken)
         {
             order.Add("visio");
-            return ValueTask.FromResult(processed);
+            return ValueTask.FromException<string>(new RetainedProcessorException(reason));
+        }
+    }
+    private sealed class RecordingVisioRunner(List<string> order, bool processed) : IPendingVisioDocumentRunner
+    {
+        public ValueTask<string> RunOneAsync(CancellationToken cancellationToken)
+        {
+            order.Add("visio");
+            return ValueTask.FromResult(processed ? "visio-extracted" : "visio-no-work");
         }
     }
 

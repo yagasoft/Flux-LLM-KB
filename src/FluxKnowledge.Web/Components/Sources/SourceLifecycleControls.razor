@@ -8,7 +8,7 @@
     @if (IsDeleting)
     {
         <span role="status" aria-live="polite">
-            @DeletionStatus (@(NeedsDeletionAttention ? DeletionProgress?.ResumePhase ?? "attention" : DeletionPhase ?? "pending")). New source work is fenced.
+            @DeletionStatus (@DisplayedDeletionPhase). New source work is fenced.
             @if (DeletionProgress is { } progress)
             {
                 <text>Committed historical memberships removed: @progress.MembershipRowsDeleted.ToString("N0", System.Globalization.CultureInfo.InvariantCulture).</text>
@@ -81,9 +81,17 @@
     private bool IsDeleting => string.Equals(State, "Deleting", StringComparison.Ordinal);
 
     private bool NeedsDeletionAttention => DeletionProgress?.State == 4 || DeletionPhase == "attention";
+    private string DisplayedDeletionPhase => (NeedsDeletionAttention ? DeletionProgress?.ResumePhase ?? "attention" : DeletionPhase) switch
+    {
+        "rebuild-index" => "rebuilding the search index",
+        { } phase => phase,
+        null => "pending"
+    };
 
     private string DeletionStatus => NeedsDeletionAttention ? "Deletion needs attention"
         : DeletionPhase == "completed" ? "Deletion completed"
+        : DeletionProgress is { State: 0 } && DeletionReason is "source-delete-sql-timeout" or "source-delete-sql-deadlock"
+            ? "Deletion will retry automatically"
         : DeletionPhase == "draining" || DeletionReason is "source-delete-search-queries-active" or "source-delete-artifact-publication-active"
             or "source-delete-native-cleanup-pending" or "source-delete-work-active"
             ? "Deletion is waiting" : "Deletion is in progress";

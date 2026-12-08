@@ -1,6 +1,7 @@
 using FluxKnowledge.Application.Ports;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace FluxKnowledge.Infrastructure.SqlServer.Workers;
 
@@ -8,7 +9,9 @@ public sealed class SqlRetainedProcessorFailureClassifier : IRetainedProcessorFa
 {
     public bool TryClassify(Exception exception, out int errorNumber)
     {
-        var sql = exception as SqlException ?? (exception is DbUpdateException ? exception.InnerException as SqlException : null);
+        while (exception is DbUpdateException or RetryLimitExceededException && exception.InnerException is { } inner)
+            exception = inner;
+        var sql = exception as SqlException;
         errorNumber = sql?.Number ?? 0;
         // Observed command timeout, deadlock and pre-login invalid security handle. Resuming the
         // retained reconciler grants no stale lease or terminal Publish replay authority.

@@ -79,6 +79,7 @@ public static class PipelineFilePresentation
         "File exceeds the effective UTF-8 text ingestion limit." => "Review the file size against the app's text limit.",
         "source-content-not-available-locally" => "Check that this file is available locally, then inspect source status.",
         "source-revision-binding-unconfirmed" => "Inspect source reconciliation; no winning revision is confirmed.",
+        "document-ocr-withdrawn-without-result" => "The recovery worker checks the current file and the previous OCR cleanup before starting a new attempt.",
         "repository-source-blocked" => "Review the source policy and recorded refusal.",
         "repository-source-deferred" => "Review the source capability and recorded deferral.",
         _ when reason?.Contains("permission", StringComparison.OrdinalIgnoreCase) == true ||

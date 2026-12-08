@@ -465,6 +465,37 @@ public sealed partial class PipelineActivitySqlTests(NativeSqlServerFixture fixt
     }
 
     [NativeSqlServerFact]
+    public async Task Visio_cleanup_hold_is_shown_in_attention_and_excluded_from_running_activity()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var root = await AddActivityRootAsync(now);
+        var held = await SeedActivityJobAsync(root, now, PublicJobState.WorkerProcessing, now.AddMinutes(3), leaseGeneration: 1);
+        var interrupted = await SeedActivityJobAsync(root, now, PublicJobState.WorkerProcessing, now.AddMinutes(-1), leaseGeneration: 1);
+        var running = await SeedActivityJobAsync(root, now, PublicJobState.WorkerProcessing, now.AddMinutes(3), leaseGeneration: 1);
+        await using (var context = new TestDbContextFactory(_fixture.ConnectionString).CreateDbContext())
+        {
+            var job = await context.Jobs.SingleAsync(row => row.PipelineRecordId == held);
+            job.Operation = PipelineOperations.ExtractVisio;
+            job.Reason = "visio-cleanup-unproven";
+            var interruptedJob = await context.Jobs.SingleAsync(row => row.PipelineRecordId == interrupted);
+            interruptedJob.Operation = PipelineOperations.ExtractVisio;
+            interruptedJob.ErrorDetails = "visio-private-input-proof-required";
+            await context.SaveChangesAsync();
+        }
+
+        var reader = ActivityReader();
+        var overview = await reader.ReadOverviewAsync(CancellationToken.None);
+        Assert.Equal(running, Assert.Single(overview.Activity.RunningTasks, item => item.SourceRootId == root).PipelineRecordId);
+        Assert.Contains(overview.Activity.Jobs, group => group.SourceRootId == root &&
+            group.State == FluxKnowledge.Application.Contracts.PipelineWorkState.Attention &&
+            group.Reason == "Visio extraction is held while cleanup is verified." && group.Count == 2);
+
+        var attention = await reader.ReadPipelineAttentionAsync("current-jobs", root, 0, "visio-cleanup-unproven", CancellationToken.None);
+        Assert.Equal(new Guid?[] { held, interrupted }.Order(), attention.Items.Select(item => item.PipelineRecordId).Order());
+        Assert.Equal("Visio cleanup awaiting verification", Assert.Single(attention.Reasons).Label);
+    }
+
+    [NativeSqlServerFact]
     public async Task Job_reason_counts_cover_all_pages_and_filter_before_paging()
     {
         var now = DateTimeOffset.UtcNow;

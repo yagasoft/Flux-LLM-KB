@@ -36,7 +36,15 @@ public sealed record SourcePipelineProgress(
 
 public sealed record SourceJournalHealth(string Mode, bool IsUnavailable, bool RecoveryRequired, string? Reason,
     DateTimeOffset? UnavailableSinceUtc, DateTimeOffset? NextRetryAtUtc,
-    DateTimeOffset? NextReconciliationAtUtc, long ReconciliationCadenceSeconds);
+    DateTimeOffset? NextReconciliationAtUtc, long ReconciliationCadenceSeconds)
+{
+    public bool? NamespaceComplete { get; init; }
+    public DateTimeOffset? LastNamespaceCoverageAtUtc { get; init; }
+    public string? NamespaceGapReason { get; init; }
+    public bool HasUnattributedJournalChanges { get; init; }
+    public DateTimeOffset? EarlyReconciliationDueAtUtc { get; init; }
+    public DateTimeOffset? NextWeeklyReconciliationAtUtc { get; init; }
+}
 
 public enum PipelineWorkState { Running, Queued, Waiting, Attention, Historical }
 
@@ -92,6 +100,7 @@ public sealed record PipelineFileItem(Guid SourceRootId, Guid SourceRevisionId, 
     string? ArchivePath, string Category, string Stage, string State, string Reason, string NextAction,
     IReadOnlyList<PipelineFileJob> Jobs, IReadOnlyList<PipelineEmbeddingProgress> Embedding)
 {
+    public string? RevisionDetails { get; init; }
     public FileTranscriptionStatus? Transcription { get; init; }
     public bool MetadataIndexed { get; init; }
     public bool CanIgnore { get; init; }

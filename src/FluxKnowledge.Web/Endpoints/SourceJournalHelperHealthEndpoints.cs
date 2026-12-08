@@ -10,11 +10,14 @@ public static class SourceJournalHelperHealthEndpoints
 {
     public static IEndpointRouteBuilder MapFluxKnowledgeSourceJournalHelperHealth(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/health/source-journal-helper", ProbeAsync);
+        endpoints.MapGet("/health/source-journal-helper", (HttpContext context, IServiceProvider services, CancellationToken token) =>
+            ProbeAsync(context, services, direct: false, token));
+        endpoints.MapGet("/health/source-journal-direct", (HttpContext context, IServiceProvider services, CancellationToken token) =>
+            ProbeAsync(context, services, direct: true, token));
         return endpoints;
     }
 
-    private static async Task<IResult> ProbeAsync(HttpContext context, IServiceProvider services, CancellationToken cancellationToken)
+    private static async Task<IResult> ProbeAsync(HttpContext context, IServiceProvider services, bool direct, CancellationToken cancellationToken)
     {
         if (!LocalOperatorLoopbackGate.IsDirectLoopback(context)) return Results.StatusCode(StatusCodes.Status403Forbidden);
         var hold = services.GetService<IDeploymentValidationHold>();
@@ -23,8 +26,9 @@ public static class SourceJournalHelperHealthEndpoints
         var reader = services.GetService<ISourceChangeJournalReader>();
         var repair = services.GetService<ISourceAccessRepairClient>();
         var repairEnabled = services.GetRequiredService<IConfiguration>().GetValue<bool>("SourceAccess:Enabled");
-        if (options is null || !options.Enabled || string.IsNullOrWhiteSpace(options.PipeName) || options.ApprovedVolumes.Length is < 1 or > 16 ||
-            reader is null || repairEnabled && repair is null)
+        if (options is null || !options.Enabled || options.ApprovedVolumes.Length is < 1 or > 16 || reader is null ||
+            direct && (!string.IsNullOrWhiteSpace(options.PipeName) || repairEnabled || repair is not null) ||
+            !direct && (string.IsNullOrWhiteSpace(options.PipeName) || repairEnabled && repair is null))
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 
         var removed = context.Request.Query["removedVolume"];

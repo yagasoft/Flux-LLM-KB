@@ -249,7 +249,8 @@ public sealed record DocumentReprocessRequest(
     string ExpectedInputSha256,
     string ExpectedProcessorFingerprint,
     Guid? FailedExtractJobId = null,
-    long? ExpectedRootConfigurationRevision = null);
+    long? ExpectedRootConfigurationRevision = null,
+    long? ExpectedFailedJobLeaseGeneration = null);
 
 public sealed record DocumentReprocessRequestResult(
     bool Created,

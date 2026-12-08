@@ -21,31 +21,55 @@ function Get-SourceJournalMigrationContract {
     }
 }
 
+function Get-SourceLifecycleMigrationContract {
+    [pscustomobject]@{
+        Baseline='20261122215123_ScheduleRecursiveOutlookCapture'
+        PriorHistoryCount=86
+        PriorHistorySha256='6428BFBBC3072CEB1B8C5E51FD826DB674F12C17CDAB0EC4E45E03A14BD14CC6'
+        Migrations=@('20261201234054_ScheduleSourceNamespaceGapReconciliation',
+            '20261202002042_IndexSuppressedPhysicalSourceCandidates','20261202004300_AddCheckpointExecutionLineage')
+        Target='20261202004300_AddCheckpointExecutionLineage'
+        UpSha256='15BEB08B1CA94E0DC27F2585499203A3D87DB872D33F8ABA95DB3069BA0E147F'
+        SchemaSqlSha256='7C0029C4D002456E2EDB6A8B284EBC5996643C191CC5FCA1096EE3DCD5F96B3D'
+        PredecessorLifecycleSchemaSha256='487A436B77F4BF6BB3C5A813A5026CCCB63C05C41104DAAE55AE9E08D1B15FB6'
+        SuccessorLifecycleSchemaSha256='47F4FB9A1E2AB6C7A37C6CB0ECE5A7237EB3156AF0ECFE71187DC6B418392E7D'
+        SuccessorJournalSchemaSha256='41473F5DA81065A48C6707D8FF11FF8B9922B93D06652B139BF3D92AFFD6A6F2'
+    }
+}
+
 function Get-SourceJournalValueHash([string]$Value) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value)))
 }
 
 function Read-SourceJournalMigrationSql {
     param([string]$Path=(Join-Path $PSScriptRoot 'source-journal-up.sql'))
+    Read-SourceJournalBoundSql $Path (Get-SourceJournalMigrationContract).UpSha256 'journal-schema-sql'
+}
+
+function Read-SourceJournalBoundSql([string]$Path,[string]$ExpectedSha256,[string]$FailurePrefix) {
     for($current=[IO.Path]::GetFullPath($Path);$current;$current=[IO.Path]::GetDirectoryName($current)){
-        if([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint){throw 'journal-schema-sql-path-unsafe'}
+        if([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint){throw "$FailurePrefix-path-unsafe"}
     }
     $file=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try{
-        if($file.Length -lt 1 -or $file.Length -gt 1048576){throw 'journal-schema-sql-size-invalid'}
+        if($file.Length -lt 1 -or $file.Length -gt 1048576){throw "$FailurePrefix-size-invalid"}
         $bytes=[byte[]]::new([int]$file.Length);$file.ReadExactly($bytes)
-        if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne (Get-SourceJournalMigrationContract).UpSha256){throw 'journal-schema-sql-bytes-changed'}
+        Assert-SourceJournalBoundSql $bytes $ExpectedSha256 $FailurePrefix
         return ,$bytes
     }finally{$file.Dispose()}
 }
 
+function Assert-SourceJournalBoundSql([byte[]]$Bytes,[string]$ExpectedSha256,[string]$FailurePrefix) {
+    if($Bytes.Length -lt 1 -or $Bytes.Length -gt 1048576){throw "$FailurePrefix-size-invalid"}
+    if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)) -cne $ExpectedSha256){throw "$FailurePrefix-bytes-changed"}
+}
+
 function Invoke-SourceJournalVerifiedSql {
     param([Parameter(Mandatory)][byte[]]$SqlBytes,[Parameter(Mandatory)][scriptblock]$RunSql)
-    if($SqlBytes.Length -lt 1 -or $SqlBytes.Length -gt 1048576){throw 'journal-schema-sql-size-invalid'}
     # Hash and decode the same private copy. The callback receives immutable text;
     # it never reopens an input path after verification or retries a failed script.
     $verified=[byte[]]$SqlBytes.Clone()
-    if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($verified)) -cne (Get-SourceJournalMigrationContract).UpSha256){throw 'journal-schema-sql-bytes-changed'}
+    Assert-SourceJournalBoundSql $verified (Get-SourceJournalMigrationContract).UpSha256 'journal-schema-sql'
     $sql=[Text.UTF8Encoding]::new($false,$true).GetString($verified).TrimStart([char]0xfeff)
     &$RunSql $sql
 }
@@ -80,50 +104,76 @@ function Invoke-SourceJournalDeploymentSql {
 
 function Get-SourceJournalDatabaseState {
     param([Parameter(Mandatory)][string]$ConnectionString)
+    $connection=New-SourceJournalDatabaseConnection $ConnectionString
+    try {
+        $connection.Open();$transaction=$connection.BeginTransaction([Data.IsolationLevel]::Serializable)
+        try {
+            $state=Read-SourceJournalConnectionState $connection $transaction
+            $transaction.Commit()
+            $state
+        } finally { $transaction.Dispose() }
+    } finally { $connection.Dispose() }
+}
+
+function New-SourceJournalDatabaseConnection([string]$ConnectionString) {
     $normalised=$ConnectionString -replace '(?i)(^|;)\s*Trust Server Certificate\s*=', '$1TrustServerCertificate=' -replace '(?i)(^|;)\s*Connect Retry Count\s*=', '$1ConnectRetryCount='
     $binding=[Data.SqlClient.SqlConnectionStringBuilder]::new($normalised)
     if(!$binding.DataSource -or !$binding.InitialCatalog -or $binding.InitialCatalog -iin @('master','model','msdb','tempdb')) {throw 'journal-schema-database-invalid'}
     $binding['Pooling']=$false;$binding['Enlist']=$false;$binding['ConnectRetryCount']=0;$binding['Connect Timeout']=5
     $binding['Application Name']='FluxKnowledge.SourceJournalSchema'
-    $connection=[Data.SqlClient.SqlConnection]::new($binding.ConnectionString)
+    [Data.SqlClient.SqlConnection]::new($binding.ConnectionString)
+}
+
+function Read-SourceJournalConnectionState($Connection, $Transaction, [switch]$LockMigrationHistory) {
+    $command=$Connection.CreateCommand();$command.Transaction=$Transaction;$command.CommandTimeout=10
     try {
-        $connection.Open();$transaction=$connection.BeginTransaction([Data.IsolationLevel]::Serializable)
-        try {
-            $command=$connection.CreateCommand();$command.Transaction=$transaction;$command.CommandTimeout=10
-            try {
-                $command.CommandText="SELECT CONCAT(CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')),N'|',DB_NAME(),N'|',CONVERT(nvarchar(36),database_guid)) FROM sys.database_recovery_status WHERE database_id=DB_ID();"
-                $identity=[string]$command.ExecuteScalar()
-                if(!$identity){throw 'journal-schema-database-incarnation-unavailable'}
-                $command.CommandText="SELECT HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','ALTER');"
-                $canAlter=[int]$command.ExecuteScalar() -eq 1
-                $command.CommandText='SELECT MigrationId FROM dbo.__EFMigrationsHistory WITH (HOLDLOCK) ORDER BY MigrationId;'
-                $history=[Collections.Generic.List[string]]::new();$reader=$command.ExecuteReader()
-                try {while($reader.Read()){$history.Add($reader.GetString(0))}}finally{$reader.Dispose()}
-                $bytes=[IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'source-journal-schema-contract.sql'))
-                if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne (Get-SourceJournalMigrationContract).SchemaSqlSha256){throw 'journal-schema-query-changed'}
-                $command.CommandText=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
-                $schema=[string]$command.ExecuteScalar()
-                if(!$schema){throw 'journal-schema-observation-missing'}
-                $null=$schema|ConvertFrom-Json
-                $vectorIndexSha256=Get-VectorPublicationMetadataIndexSha256 -Connection $connection -Transaction $transaction
-                $windowSchemaSha256=Get-PassageWindowEligibilitySchemaSha256 -Connection $connection -Transaction $transaction
-                $queueIndexSha256=Get-SourceDeletionPendingQueueIndexSha256 -Connection $connection -Transaction $transaction
-                $outlookSchemaSha256=if($history.Count -ge 80){ Get-OutlookWatchedSourceSchemaSha256 -Connection $connection -Transaction $transaction }
-                $residencySchema=if($history.Count -ge 83){ Get-GpuModelResidencySchemaFingerprint $connection $transaction }
-                $mediaSchema=if($history.Count -ge 82){ Get-MediaTranscriptionSchemaFingerprint $connection $transaction }
-                $codexWorkspaceSchemaKind=if($history.Count -ge 81){ Get-CodexWorkspaceNotesSchemaKind -Connection $connection -Transaction $transaction }
-                $recursiveOutlookSchema=if($history.Count -ge 85){ Get-OutlookRecursiveCaptureSchemaKind $connection $transaction }
-                $transaction.Commit()
-                [pscustomobject]@{Identity=$identity;History=$history.ToArray();CanAlter=$canAlter;SchemaSha256=(Get-SourceJournalValueHash $schema);
-                    VectorPublicationIndexSha256=$vectorIndexSha256;WindowEligibilitySchemaSha256=$windowSchemaSha256;QueueIndexSha256=$queueIndexSha256;
-                    OutlookSchemaSha256=$outlookSchemaSha256;CodexWorkspaceSchemaKind=$codexWorkspaceSchemaKind;MediaSchemaFingerprint=$mediaSchema;ResidencySchemaFingerprint=$residencySchema;OutlookRecursiveCaptureSchema=$recursiveOutlookSchema}
-            }finally{$command.Dispose()}
-        }finally{$transaction.Dispose()}
-    }finally{$connection.Dispose()}
+        $command.CommandText="SELECT CONCAT(CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')),N'|',DB_NAME(),N'|',CONVERT(nvarchar(36),database_guid)) FROM sys.database_recovery_status WHERE database_id=DB_ID();"
+        $identity=[string]$command.ExecuteScalar()
+        if(!$identity){throw 'journal-schema-database-incarnation-unavailable'}
+        $command.CommandText="SELECT HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','ALTER');"
+        $canAlter=[int]$command.ExecuteScalar() -eq 1
+        $historyLock=if($LockMigrationHistory){'TABLOCKX,HOLDLOCK'}else{'HOLDLOCK'}
+        $command.CommandText="SELECT MigrationId FROM dbo.__EFMigrationsHistory WITH ($historyLock) ORDER BY MigrationId;"
+        $history=[Collections.Generic.List[string]]::new();$reader=$command.ExecuteReader()
+        try {while($reader.Read()){$history.Add($reader.GetString(0))}}finally{$reader.Dispose()}
+        $bytes=[IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'source-journal-schema-contract.sql'))
+        if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne (Get-SourceJournalMigrationContract).SchemaSqlSha256){throw 'journal-schema-query-changed'}
+        $command.CommandText=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+        $schema=[string]$command.ExecuteScalar()
+        if(!$schema){throw 'journal-schema-observation-missing'}
+        $null=$schema|ConvertFrom-Json
+        $vectorIndexSha256=Get-VectorPublicationMetadataIndexSha256 -Connection $connection -Transaction $transaction
+        $windowSchemaSha256=Get-PassageWindowEligibilitySchemaSha256 -Connection $connection -Transaction $transaction
+        $queueIndexSha256=Get-SourceDeletionPendingQueueIndexSha256 -Connection $connection -Transaction $transaction
+        $outlookSchemaSha256=if($history.Count -ge 80){ Get-OutlookWatchedSourceSchemaSha256 -Connection $connection -Transaction $transaction }
+        $residencySchema=if($history.Count -ge 83){ Get-GpuModelResidencySchemaFingerprint $connection $transaction }
+        $mediaSchema=if($history.Count -ge 82){ Get-MediaTranscriptionSchemaFingerprint $connection $transaction }
+        $codexWorkspaceSchemaKind=if($history.Count -ge 81){ Get-CodexWorkspaceNotesSchemaKind -Connection $connection -Transaction $transaction }
+        $recursiveOutlookSchema=if($history.Count -ge 85){ Get-OutlookRecursiveCaptureSchemaKind $connection $transaction }
+        $lifecycleSchema=if($history.Count -ge (Get-SourceLifecycleMigrationContract).PriorHistoryCount){
+            $lifecycleBytes=[IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'source-lifecycle-schema-contract.sql'))
+            if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($lifecycleBytes)) -cne (Get-SourceLifecycleMigrationContract).SchemaSqlSha256){
+                throw 'source-lifecycle-schema-query-changed'
+            }
+            $command.CommandText=[Text.UTF8Encoding]::new($false,$true).GetString($lifecycleBytes)
+            $observation=[string]$command.ExecuteScalar()
+            if(!$observation){throw 'source-lifecycle-schema-observation-missing'}
+            Get-SourceJournalValueHash $observation
+        }
+        [pscustomobject]@{Identity=$identity;History=$history.ToArray();CanAlter=$canAlter;SchemaSha256=(Get-SourceJournalValueHash $schema);
+            VectorPublicationIndexSha256=$vectorIndexSha256;WindowEligibilitySchemaSha256=$windowSchemaSha256;QueueIndexSha256=$queueIndexSha256;
+            OutlookSchemaSha256=$outlookSchemaSha256;CodexWorkspaceSchemaKind=$codexWorkspaceSchemaKind;MediaSchemaFingerprint=$mediaSchema;
+            ResidencySchemaFingerprint=$residencySchema;OutlookRecursiveCaptureSchema=$recursiveOutlookSchema;SourceLifecycleSchemaSha256=$lifecycleSchema}
+    } finally { $command.Dispose() }
 }
 
 function Assert-SourceJournalSchema {
     param([Parameter(Mandatory)]$DatabaseState,[switch]$AllowBaseline)
+    Assert-SourceJournalSchemaCore $DatabaseState -AllowBaseline:$AllowBaseline
+}
+
+function Assert-SourceJournalSchemaCore {
+    param([Parameter(Mandatory)]$DatabaseState,[switch]$AllowBaseline,[switch]$ArchivedIntent)
     $contract=Get-SourceJournalMigrationContract;$history=@($DatabaseState.History)
     $metadata=Get-VectorPublicationMetadataMigrationContract
     $window=Get-PassageWindowEligibilityMigrationContract
@@ -134,6 +184,38 @@ function Assert-SourceJournalSchema {
     $residencyObservation=$DatabaseState.PSObject.Properties['ResidencySchemaFingerprint']
     $residency=Get-PassageWindowEligibilityMigrationContract -GpuResidency
     $journalHash = $contract.SchemaSha256
+    $lifecycle=Get-SourceLifecycleMigrationContract
+    $lifecycleSuccessor=$false
+    if ($history.Count -ge $lifecycle.PriorHistoryCount) {
+        $prefix=@($history[0..($lifecycle.PriorHistoryCount-1)])
+        if ($prefix[-1] -cne $lifecycle.Baseline -or
+            (Get-SourceJournalValueHash ($prefix -join [char]10)) -cne $lifecycle.PriorHistorySha256) {
+            throw 'source-lifecycle-migration-history-invalid'
+        }
+        $observation=$DatabaseState.PSObject.Properties['SourceLifecycleSchemaSha256']
+        if ($history.Count -eq $lifecycle.PriorHistoryCount) {
+            $baselineJournal=(Get-PassageWindowEligibilityMigrationContract -AncestorReconciliation).SuccessorJournalSchemaSha256
+            # Before this contract, archived migration receipts had no lifecycle
+            # observation. Live reads and all successor receipts require it.
+            $legacyReceipt=$ArchivedIntent -and !$observation
+            $knownShape=$observation -and $observation.Value -ceq $lifecycle.PredecessorLifecycleSchemaSha256
+            if ($DatabaseState.SchemaSha256 -cne $baselineJournal -or
+                (!$legacyReceipt -and !$knownShape)) {
+                throw 'source-lifecycle-predecessor-shape-invalid'
+            }
+        } else {
+            if ($history.Count -ne ($lifecycle.PriorHistoryCount+$lifecycle.Migrations.Count) -or
+                ($history[$lifecycle.PriorHistoryCount..($history.Count-1)] -join '|') -cne ($lifecycle.Migrations -join '|')) {
+                throw 'source-lifecycle-migration-history-invalid'
+            }
+            if (!$observation -or $observation.Value -cne $lifecycle.SuccessorLifecycleSchemaSha256 -or
+                $DatabaseState.SchemaSha256 -cne $lifecycle.SuccessorJournalSchemaSha256) {
+                throw 'source-lifecycle-successor-shape-invalid'
+            }
+            $lifecycleSuccessor=$true
+            $history=$prefix
+        }
+    }
     if ($history.Count -eq 85) {
         $recursiveObservation = $DatabaseState.PSObject.Properties['OutlookRecursiveCaptureSchema']
         if (!$recursiveObservation -or $recursiveObservation.Value -cne 'Old') {
@@ -154,12 +236,13 @@ function Assert-SourceJournalSchema {
     if ($history.Count -eq 85) {
         $ancestor = Get-PassageWindowEligibilityMigrationContract -AncestorReconciliation
         $prefix = @($history[0..83])
-        if ($history[-1] -cne $ancestor.Target -or $DatabaseState.SchemaSha256 -cne $ancestor.SuccessorJournalSchemaSha256 -or
+        $ancestorJournal=if($lifecycleSuccessor){$lifecycle.SuccessorJournalSchemaSha256}else{$ancestor.SuccessorJournalSchemaSha256}
+        if ($history[-1] -cne $ancestor.Target -or $DatabaseState.SchemaSha256 -cne $ancestorJournal -or
             (Get-SourceJournalValueHash ($prefix -join [char]10)) -cne $ancestor.PriorHistorySha256) {
             throw 'journal-schema-ancestor-reconciliation-successor-invalid'
         }
         $history = $prefix
-        $journalHash = $ancestor.SuccessorJournalSchemaSha256
+        $journalHash = $ancestorJournal
     }
     $hasResidency=$history.Count -eq 84
     if ($hasResidency) {
@@ -225,11 +308,57 @@ function Assert-SourceJournalSchema {
     if(!$complete -and !($AllowBaseline -and $base)){throw 'journal-schema-partial-or-unreviewed-state-retain-hold'}
 }
 
+function Get-SourceLifecycleMigrationStateKind {
+    param([Parameter(Mandatory)]$DatabaseState,[Parameter(Mandatory)][string]$ExpectedDatabaseIdentity)
+    if ($DatabaseState.Identity -cne $ExpectedDatabaseIdentity) { throw 'source-lifecycle-database-incarnation-changed' }
+    $contract=Get-SourceLifecycleMigrationContract
+    if (@($DatabaseState.History).Count -lt $contract.PriorHistoryCount) { throw 'source-lifecycle-migration-history-invalid' }
+    Assert-SourceJournalSchema $DatabaseState
+    if (@($DatabaseState.History).Count -eq $contract.PriorHistoryCount) { return 'Old' }
+    'New'
+}
+
+function Read-SourceLifecycleMigrationSql {
+    param([string]$Path=(Join-Path $PSScriptRoot 'source-lifecycle-up.sql'))
+    Read-SourceJournalBoundSql $Path (Get-SourceLifecycleMigrationContract).UpSha256 'source-lifecycle-sql'
+}
+
+function Invoke-SourceLifecycleMigrationSql {
+    param([Parameter(Mandatory)][byte[]]$SqlBytes,[Parameter(Mandatory)][string]$ConnectionString,
+        [Parameter(Mandatory)][string]$ExpectedDatabaseIdentity)
+    $verified=[byte[]]$SqlBytes.Clone()
+    Assert-SourceJournalBoundSql $verified (Get-SourceLifecycleMigrationContract).UpSha256 'source-lifecycle-sql'
+    $sql=[Text.UTF8Encoding]::new($false,$true).GetString($verified)
+    $connection=New-SourceJournalDatabaseConnection $ConnectionString
+    try {
+        $connection.Open()
+        $transaction=$connection.BeginTransaction([Data.IsolationLevel]::Serializable)
+        try {
+            $before=Read-SourceJournalConnectionState $connection $transaction -LockMigrationHistory
+            if ((Get-SourceLifecycleMigrationStateKind $before $ExpectedDatabaseIdentity) -cne 'Old') { throw 'source-lifecycle-exact-predecessor-required' }
+            if (!$before.CanAlter) { throw 'source-lifecycle-alter-permission-required' }
+            foreach ($batch in [regex]::Split($sql,'(?im)^\s*GO\s*(?:--.*)?$') | Where-Object { ![string]::IsNullOrWhiteSpace($_) }) {
+                $command=$connection.CreateCommand()
+                try {
+                    $command.Transaction=$transaction
+                    $command.CommandTimeout=120
+                    $command.CommandText=$batch
+                    $null=$command.ExecuteNonQuery()
+                } finally { $command.Dispose() }
+            }
+            $after=Read-SourceJournalConnectionState $connection $transaction
+            if ((Get-SourceLifecycleMigrationStateKind $after $ExpectedDatabaseIdentity) -cne 'New') { throw 'source-lifecycle-transaction-successor-invalid' }
+            $transaction.Commit()
+        } finally { $transaction.Dispose() }
+    } finally { $connection.Dispose() }
+}
+
 function New-SourceJournalMigrationState {
     param([Parameter(Mandatory)]$DatabaseState,[Parameter(Mandatory)][string]$ReceiptDirectory,
         [Parameter(Mandatory)][string]$ReleaseId,[Parameter(Mandatory)][string]$SqlSha256)
     Assert-SourceJournalSchema $DatabaseState -AllowBaseline
     $contract=Get-SourceJournalMigrationContract
+    if(@($DatabaseState.History).Count -gt (Get-SourceLifecycleMigrationContract).PriorHistoryCount){throw 'journal-schema-legacy-migration-successor-unsupported'}
     if($SqlSha256 -cne $contract.UpSha256 -or $ReleaseId -cnotmatch '^[A-Za-z0-9-]{1,100}$'){throw 'journal-schema-release-binding-invalid'}
     $already=@($DatabaseState.History).Count -gt $contract.BaselineHistoryCount
     if(!$already -and $DatabaseState.CanAlter -cne $true){throw 'journal-schema-alter-permission-required'}
@@ -425,7 +554,7 @@ function Get-SourceJournalHeldMigrationIntent {
     }
     # Legacy receipts without index evidence remain valid only for the states
     # already accepted by the schema contract. A metadata successor requires it.
-    Assert-SourceJournalSchema $original -AllowBaseline
+    Assert-SourceJournalSchemaCore $original -AllowBaseline -ArchivedIntent
     $expected=@($original.History)
     $expectedSchema = $original.SchemaSha256
     if($expected.Count -eq $contract.BaselineHistoryCount){
@@ -461,4 +590,5 @@ function Get-SourceJournalHeldReleaseId {
 Export-ModuleMember -Function Get-SourceJournalMigrationContract,Get-SourceJournalDatabaseState,Assert-SourceJournalSchema,
     New-SourceJournalMigrationState,Invoke-SourceJournalMigrationAttempt,Assert-SourceJournalPredecessorStart,Invoke-SourceJournalApplicationAdmission,
     Assert-SourceJournalComposedApplicationSchema,Get-SourceJournalHeldMigrationIntent,Get-SourceJournalHeldReleaseId,
-    Read-SourceJournalMigrationSql,Invoke-SourceJournalVerifiedSql,Invoke-SourceJournalDeploymentSql
+    Read-SourceJournalMigrationSql,Invoke-SourceJournalVerifiedSql,Invoke-SourceJournalDeploymentSql,
+    Get-SourceLifecycleMigrationContract,Get-SourceLifecycleMigrationStateKind,Read-SourceLifecycleMigrationSql,Invoke-SourceLifecycleMigrationSql

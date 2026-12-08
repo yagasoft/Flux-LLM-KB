@@ -1,4 +1,5 @@
 @using FluxKnowledge.Application.Contracts
+@using FluxKnowledge.Web.Components.Sources
 
 @if (Source.JournalHealth is { } health)
 {
@@ -37,12 +38,32 @@
         }
         else if (health.Mode == "JournalPartial" && !health.IsUnavailable)
         {
-            <p>The source has unresolved namespace or path evidence. Open source status to see what needs reconciliation.</p>
+            @if (health.NamespaceComplete != true)
+            {
+                <p>@SourceNamespaceStatusPresentation.Describe(health.NamespaceGapReason, health.HasUnattributedJournalChanges)</p>
+            }
+            else
+            {
+                <p>Some files still need attention. Open source status to review the affected files.</p>
+            }
+        }
+        @if (health.LastNamespaceCoverageAtUtc is { } completed)
+        {
+            <p>Last completed metadata coverage <time datetime="@completed.ToString("O")">@Utc(completed)</time>.</p>
         }
         <p>Metadata reconciliation runs weekly. Quiet, unchanged files are not reread.
             @if (Source.Lifecycle != "Enabled")
             {
                 <span>Updates remain blocked while this source is @Source.Lifecycle.ToLowerInvariant(). It will not resume automatically.</span>
+            }
+            else if (health.EarlyReconciliationDueAtUtc is { } early && health.NextReconciliationAtUtc == early &&
+                (health.NextWeeklyReconciliationAtUtc is null || early < health.NextWeeklyReconciliationAtUtc))
+            {
+                <span>Early metadata reconciliation is due <time datetime="@early.ToString("O")">@Utc(early)</time>.</span>
+                @if (health.NextWeeklyReconciliationAtUtc is { } weekly)
+                {
+                    <span>Next weekly reconciliation <time datetime="@weekly.ToString("O")">@Utc(weekly)</time>.</span>
+                }
             }
             else if (health.NextReconciliationAtUtc is { } next)
             {
@@ -53,7 +74,7 @@
         @if (Source.Lifecycle == "Enabled" && !ControlsDisabled)
         {
             <GuidedRecoveryAction Action="source_sync" TargetId="Source.Id" SourceRootId="Source.Id"
-                                  ReconcileMetadata="true" ActionLabel="Reconcile" InitialButtonLabel="Reconcile"
+                                  ReconcileMetadata="true" ActionLabel="Reconcile" InitialButtonLabel="Review reconciliation"
                                   CanDismissReceipt="true" OnCommitted="OnCommitted" />
         }
     </aside>

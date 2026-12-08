@@ -13,7 +13,8 @@ public sealed partial class SqlSegmentedIndexStore
 {
     internal sealed record RootRefreshProof(Guid CandidateId, byte[] RowVersion);
 
-    private async Task<RootRefreshProof?> ReadRootRefreshProofAsync(Guid id, CancellationToken token)
+    internal static async Task<RootRefreshProof?> ReadRootRefreshProofAsync(
+        IDbContextFactory<FluxKnowledgeDbContext> contexts, Guid id, CancellationToken token)
     {
         IndexPublicationCandidateEntity expected;
         await using (var context = await contexts.CreateDbContextAsync(token))

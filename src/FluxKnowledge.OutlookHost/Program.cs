@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using FluxKnowledge.Application.Contracts;
+using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Application.Operations;
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Application.Sources;
@@ -132,8 +133,8 @@ internal sealed class DefaultOutlookHostApplicationFactory : IOutlookHostApplica
             liveRoot,
             new LiveRootStorageSafety(liveRoot, FileSystemLiveRootPathInspector.Instance));
         var spoolRootPreflight = new SqlOutlookSpoolRootPreflight(contextFactory, spoolRootPolicy);
-        IOutlookCaptureStore store = new SqlOutlookCaptureStore(
-            contextFactory, deploymentValidationHold: new FileDeploymentValidationHold(liveRoot));
+        var deploymentHold = new FileDeploymentValidationHold(liveRoot);
+        IOutlookCaptureStore store = new SqlOutlookCaptureStore(contextFactory, deploymentValidationHold: deploymentHold);
         var controlPlane = new SqlOutlookHostControlPlane(store, contextFactory);
         var dispatcher = new OutlookStaDispatcher();
         var environment = new WindowsOutlookHostEnvironment();
@@ -163,8 +164,8 @@ internal sealed class DefaultOutlookHostApplicationFactory : IOutlookHostApplica
             adapterFactory,
             diagnostics: diagnostics);
         var outlook = new ComposedOutlookHostApplication(catchUp, browse, dispatcher, spoolRootPreflight);
-        var visio = new PendingVisioDocumentRunner(contextFactory, liveRoot.RetainedRoot);
-        return new DesktopHostApplication(visio, outlook);
+        var visio = new PendingVisioDocumentRunner(contextFactory, liveRoot.RetainedRoot, deploymentHold: deploymentHold);
+        return new DesktopHostApplication(visio, outlook, outcomeStore: contextFactory);
     }
 
     private sealed class OutlookDbContextFactory(DbContextOptions<FluxKnowledgeDbContext> options)
@@ -182,20 +183,50 @@ internal sealed class DefaultOutlookHostApplicationFactory : IOutlookHostApplica
 
 internal interface IPendingVisioDocumentRunner
 {
-    ValueTask<bool> RunOneAsync(CancellationToken cancellationToken);
+    ValueTask<string> RunOneAsync(CancellationToken cancellationToken);
 }
 
 internal sealed class DesktopHostApplication(
     IPendingVisioDocumentRunner visio,
-    IOutlookHostApplication outlook) : IOutlookHostApplication
+    IOutlookHostApplication outlook,
+    IDbContextFactory<FluxKnowledgeDbContext>? outcomeStore = null,
+    TextWriter? outcomeOutput = null) : IOutlookHostApplication
 {
     public async ValueTask<OutlookHostRunResult> RunOnceAsync(CancellationToken cancellationToken)
     {
-        var processedVisio = await visio.RunOneAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var invocationId = Guid.NewGuid();
+        string visioOutcome;
+        try
+        {
+            visioOutcome = await visio.RunOneAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (RetainedProcessorException failure) when (!cancellationToken.IsCancellationRequested &&
+            failure.OutcomeCode is "visio-preparation-pending" or "visio-registration-unavailable" or
+                "visio-job-not-claimed" or "visio-cleanup-unproven" or
+                "visio-existing-session-refused" or "visio-extractor-already-running" or "visio-execution-gate-busy")
+        {
+            visioOutcome = failure.OutcomeCode;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        await RecordOutcomeAsync(invocationId, "visio", visioOutcome, cancellationToken).ConfigureAwait(false);
         var outlookResult = await outlook.RunOnceAsync(cancellationToken).ConfigureAwait(false);
-        return processedVisio && outlookResult.Reason == OutlookHostExitReason.NoDurableWork
-            ? new OutlookHostRunResult(OutlookHostExitReason.Completed)
-            : outlookResult;
+        await RecordOutcomeAsync(invocationId, "outlook", outlookResult.Reason.ToString(), cancellationToken).ConfigureAwait(false);
+        return outlookResult;
+    }
+
+    private async ValueTask RecordOutcomeAsync(Guid invocationId, string workload, string outcomeCode, CancellationToken cancellationToken)
+    {
+        if (outcomeStore is not null)
+        {
+            await using var context = await outcomeStore.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            OperatorEventAppender.Add(context, new OperatorEventDraft($"desktop_companion.{workload}", "desktop_companion",
+                "information", "desktop-companion", DateTimeOffset.UtcNow, CorrelationId: $"desktop:{invocationId:N}",
+                Details: new { reasonCode = outcomeCode }));
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await (outcomeOutput ?? Console.Out).WriteLineAsync(
+            System.Text.Json.JsonSerializer.Serialize(new { invocationId, workload, outcomeCode })).ConfigureAwait(false);
     }
 
     public ValueTask DisposeAsync() => outlook.DisposeAsync();
@@ -203,14 +234,19 @@ internal sealed class DesktopHostApplication(
 
 internal sealed class PendingVisioDocumentRunner(
     IDbContextFactory<FluxKnowledgeDbContext> contextFactory,
-    string retainedRoot) : IPendingVisioDocumentRunner
+    string retainedRoot,
+    Func<IVisioDocumentExtractor>? createExtractor = null,
+    Func<IVisioDocumentExtractor, IVisioDocumentExtractor>? acquireVisioLease = null,
+    IDeploymentValidationHold? deploymentHold = null) : IPendingVisioDocumentRunner
 {
-    public async ValueTask<bool> RunOneAsync(CancellationToken cancellationToken)
+    public async ValueTask<string> RunOneAsync(CancellationToken cancellationToken)
     {
-        DocumentReprocessRequest? request;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (deploymentHold?.IsHeld == true) return "deployment-validation-held";
+        VisioScheduledWork? selected;
         try
         {
-            request = await VisioDocumentPipelineRunner.ReadNextRequestAsync(contextFactory, cancellationToken).ConfigureAwait(false);
+            selected = await VisioDocumentPipelineRunner.ReadNextScheduledWorkAsync(contextFactory, [], cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure) when (!cancellationToken.IsCancellationRequested &&
             StartupAvailabilityFailure(failure) is { } sql)
@@ -219,27 +255,30 @@ internal sealed class PendingVisioDocumentRunner(
             // Do not classify or retry any failure after that boundary.
             throw new DatabaseStartupUnavailableException(sql.Number, failure);
         }
-        if (request is null)
-        {
-            return false;
-        }
+        if (selected is null)
+            return "visio-no-work";
 
-        var extractor = new VisioDocumentExtractor();
-        if (extractor.GetUnavailableReason() is not null)
-        {
-            return false;
-        }
+        var extractor = createExtractor?.Invoke() ?? new VisioDocumentExtractor();
+        if (extractor.GetUnavailableReason() is { } unavailable)
+            return unavailable;
 
-        using var executionLease = VisioExecutionLease.Acquire(extractor);
+        var executionLease = acquireVisioLease?.Invoke(extractor) ??
+            VisioExecutionLease.Acquire((VisioDocumentExtractor)extractor);
+        using var leaseLifetime = executionLease as IDisposable;
         using var reader = new SqlRetainedSourceReader(contextFactory, retainedRoot);
-        return await VisioDocumentPipelineRunner.ExecuteAsync(
-            request,
-            contextFactory,
-            reader,
-            executionLease,
-            TextWriter.Null,
-            cancellationToken,
-            retainedRoot).ConfigureAwait(false) == 0;
+        var attempted = new HashSet<Guid>();
+        var outcome = "visio-no-work";
+        while (selected is not null)
+        {
+            attempted.Add(selected.ActivityId);
+            var attempt = await VisioDocumentPipelineRunner.ExecuteScheduledAsync(
+                selected, contextFactory, reader, executionLease, Console.Out, cancellationToken, retainedRoot,
+                deploymentHold: deploymentHold).ConfigureAwait(false);
+            outcome = attempt.Outcome;
+            if (!attempt.Continue || attempted.Count >= VisioDocumentPipelineRunner.ScheduledAttemptBudget) break;
+            selected = await VisioDocumentPipelineRunner.ReadNextScheduledWorkAsync(contextFactory, attempted, cancellationToken).ConfigureAwait(false);
+        }
+        return outcome;
     }
 
     private static SqlException? StartupAvailabilityFailure(Exception failure)

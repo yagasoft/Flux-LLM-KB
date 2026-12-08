@@ -206,10 +206,37 @@ public sealed partial class SqlSourceIncrementalCoordinator
                 SourcePathScope.Contains(t.RelativePath, t.IsSubtree, x.RelativePath))).ToList();
             deferred.AddRange(unconfirmedEvidence);
             state.DeferredEvidenceJson = JsonSerializer.Serialize(deferred.Distinct().ToArray());
-            var namespaceComplete = plan.IsNamespaceSweep && !unconfirmedEvidence.Any(NamespaceIssue) &&
-                state.NamespaceGeneration == plan.NamespaceGeneration;
-            if (namespaceComplete) { state.NamespaceComplete = true; state.UnresolvedThroughUsn = null; }
-            if (unconfirmedEvidence.Any(NamespaceIssue)) { state.NamespaceComplete = false; state.NamespaceGeneration++; }
+            var now = time.GetUtcNow();
+            var namespaceIssue = unconfirmedEvidence.Any(NamespaceIssue);
+            var completedCoverage = plan.IsNamespaceSweep && !namespaceIssue;
+            // Unattributed journal records advance a separate horizon. A walk can cover
+            // the horizon it started with even when newer attributable work arrived. It
+            // cannot certify an unattributed record beyond that frozen journal cursor.
+            if (completedCoverage && plan.Cursor is { } cursor && state.UnresolvedThroughUsn <= cursor.NextUsn)
+            {
+                state.UnresolvedThroughUsn = null;
+                if (state.NamespaceGapReason == SqlSourceIncrementalState.UnattributedNamespaceGap)
+                    state.NamespaceGapReason = null;
+            }
+            var namespaceComplete = completedCoverage && state.NamespaceGeneration == plan.NamespaceGeneration && state.UnresolvedThroughUsn is null;
+            if (completedCoverage && (state.LastNamespaceCoverageGeneration is null || state.LastNamespaceCoverageGeneration <= plan.NamespaceGeneration))
+            {
+                state.LastNamespaceCoverageAtUtc = now;
+                state.LastNamespaceCoverageGeneration = plan.NamespaceGeneration;
+            }
+            if (namespaceComplete)
+            {
+                state.NamespaceComplete = true;
+                state.NamespaceGapReason = null;
+                SqlSourceIncrementalState.ClearEarlyReconciliation(state);
+            }
+            if (namespaceIssue)
+            {
+                state.NamespaceComplete = false;
+                if (state.NamespaceGeneration == plan.NamespaceGeneration || state.NamespaceGapReason is null)
+                    state.NamespaceGapReason = "metadata-enumeration-incomplete";
+                state.NamespaceGeneration++;
+            }
             if (plan.IsBaseline)
             {
                 state.LastBaselineAtUtc = time.GetUtcNow();
@@ -222,10 +249,10 @@ public sealed partial class SqlSourceIncrementalCoordinator
             }
             if (plan.IsBaseline || plan.IsReconciliation)
             {
-                var reconciledAt = time.GetUtcNow();
-                state.LastReconciliationAtUtc = reconciledAt;
+                state.LastReconciliationAtUtc = now;
+                if (!plan.PreserveWeeklyReconciliation) state.WeeklyReconciliationAnchorAtUtc = null;
                 if (state.AncestorReconciliationDueAtUtc is not null && plan.IsBaseline)
-                    state.AncestorReconciliationDueAtUtc = namespaceComplete ? null : reconciledAt.Add(root.ReconciliationCadence);
+                    state.AncestorReconciliationDueAtUtc = namespaceComplete ? null : now.Add(root.ReconciliationCadence);
             }
             state.LastStatisticsJson = JsonSerializer.Serialize(new { kind = plan.IsBaseline ? "baseline" : "targeted", seen = seen.Count, targets = plan.Targets.Count, deferred = deferred.Count });
             var pending = await db.SourcePendingChanges.Where(x => x.SourceRootId == root.Id.Value).ToArrayAsync(ct).ConfigureAwait(false);
@@ -267,17 +294,29 @@ public sealed partial class SqlSourceIncrementalCoordinator
             var remaining = db.ChangeTracker.Entries<SourcePendingChangeEntity>().Where(x => x.State != EntityState.Deleted &&
                 x.Entity.SourceRootId == root.Id.Value).Select(x => x.Entity).ToArray();
             if (!plan.IsFallback && !SqlSourceIncrementalState.RequiresBaseline(state) && state.UnresolvedThroughUsn is null &&
+                state.EarlyReconciliationDueAtUtc is null &&
                 !deferred.Any(NamespaceIssue) && !remaining.Any(x => (x.ReasonFlags & SourcePendingReasons.NamespaceMask) != 0))
+            {
                 state.NamespaceComplete = true;
+                state.NamespaceGapReason = null;
+            }
             if (plan.IsNamespaceSweep)
                 foreach (var item in remaining.Where(x => (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) == SourcePendingReasons.NamespaceMetadata))
                 {
-                    item.NotBeforeUtc = time.GetUtcNow().Add(root.ReconciliationCadence);
+                    item.NotBeforeUtc = (state.WeeklyReconciliationAnchorAtUtc ?? now).Add(root.ReconciliationCadence);
                     item.RetryGeneration = item.Generation;
                 }
             state.Mode = plan.IsFallback ? "Fallback" : SqlSourceIncrementalState.RequiresBaseline(state) ? "BaselineRequired" :
                 deferred.Count == 0 && state.NamespaceComplete ? "Journal" : "JournalPartial";
             state.Reason = state.Mode switch { "Fallback" => "journal-unavailable", "JournalPartial" => "deferred-or-incomplete-namespace", "Journal" => null, _ => state.Reason };
+            if (namespaceIssue && state.EarlyReconciliationDueAtUtc is null)
+            {
+                var previous = oldIssues.ToHashSet();
+                if (unconfirmedEvidence.Any(issue => issue.NamespaceIncomplete && !previous.Contains(issue) &&
+                    (issue.Kind == "changed" || issue is { Kind: "partial", Detail: "CloudDirectoryNamespaceIncomplete" }) &&
+                    InDeclaredScope(issue.RelativePath)))
+                    SqlSourceIncrementalState.ScheduleEarlyReconciliation(state, current, now);
+            }
             if (inventory is not null)
             {
                 foreach (var revision in await db.SourceRevisions.Where(x => seenIds.Contains(x.Id) &&

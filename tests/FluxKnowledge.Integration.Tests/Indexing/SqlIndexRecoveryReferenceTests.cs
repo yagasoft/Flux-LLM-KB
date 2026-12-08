@@ -94,6 +94,21 @@ public sealed class SqlIndexRecoveryReferenceTests(NativeSqlServerFixture fixtur
     }
 
     [NativeSqlServerFact]
+    public async Task Deployment_audit_refuses_a_replaced_catalogue_before_invalidating_its_existing_seal()
+    {
+        await InitialiseAsync();
+        var result = await Store().AuditAsync(Recovery, Index, CancellationToken.None);
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await Store().AuditBoundAsync(Recovery, Index, Guid.NewGuid(), CancellationToken.None));
+        Assert.Equal("index-recovery-database-incarnation-changed", refused.Message);
+
+        await using var db = await SqlTestData.CreateFactory(fixture).CreateDbContextAsync();
+        var seal = await db.IndexRecoveryAudit.AsNoTracking().SingleAsync();
+        Assert.True(seal.IsValid);
+        Assert.Equal(result.InventoryChecksum, seal.InventoryChecksum);
+    }
+
+    [NativeSqlServerFact]
     public async Task A_writer_invalidates_before_filesystem_work_and_excludes_sealing_until_it_finishes()
     {
         await InitialiseAsync();

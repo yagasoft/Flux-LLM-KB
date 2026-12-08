@@ -20,7 +20,7 @@ internal sealed record SqlRetainedPublicationBinding(SourceRevisionEntity Input,
             return null;
         }
 
-        var input = await context.SourceRevisions.SingleOrDefaultAsync(
+        var input = await context.SourceRevisions.AsNoTracking().SingleOrDefaultAsync(
             value => value.Id == inputRevisionId,
             cancellationToken).ConfigureAwait(false);
         if (input is null || input.ParentSourceRevisionId is not { } ownerRevisionId)
@@ -94,7 +94,8 @@ internal sealed record SqlRetainedPublicationBinding(SourceRevisionEntity Input,
                    (candidateBranch.ProcessorFingerprint == ImageDocumentInputProcessor.Capability.ProcessorFingerprint ||
                     candidateBranch.ProcessorFingerprint == PdfDocumentProcessor.Capability.ProcessorFingerprint) &&
                    ownerActivity.DescriptorFingerprint == DocumentProcessingInput.DocumentRecoveryActivityPrefix + ownerActivity.Id.ToString().Replace("-", "").ToLower())
-            select new { Branch = candidateBranch, OwnerActivity = ownerActivity, ChildActivity = childActivity, Owner = ownerRevision, Member = member, ChildArtifact = childArtifact }).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            select new { Branch = candidateBranch, OwnerActivity = ownerActivity, ChildActivity = childActivity, Owner = ownerRevision, Member = member, ChildArtifact = childArtifact })
+            .AsNoTracking().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
         if (binding is null)
         {
             throw new InvalidOperationException("The document publication has no exact completed retained-processor binding.");

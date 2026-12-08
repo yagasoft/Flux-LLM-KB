@@ -43,6 +43,16 @@ public sealed class SourceDeletionStatusTests
     }
 
     [Fact]
+    public async Task A_scheduled_index_rebuild_retry_names_the_phase_and_action()
+    {
+        var progress = new SourceDeletionProgressProjection(Guid.NewGuid(), 0, null, 0, null);
+        var html = await RenderAsync("rebuild-index", "source-delete-sql-timeout", progress);
+
+        Assert.Contains("Deletion will retry automatically (rebuilding the search index)", html);
+        Assert.DoesNotContain("Retry cleanup", html);
+    }
+
+    [Fact]
     public async Task Attention_retains_committed_progress_and_the_phase_to_resume()
     {
         var id = Guid.Parse("A267714C-C21C-46D2-8C87-EFCBF9AA490D");

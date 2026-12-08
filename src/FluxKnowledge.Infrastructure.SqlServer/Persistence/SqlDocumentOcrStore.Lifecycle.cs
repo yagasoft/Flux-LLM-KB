@@ -157,7 +157,7 @@ public sealed partial class SqlDocumentOcrStore
             request.NativeCleanupConfirmedAtUtc = proof.ObservedAtUtc; request.CleanupProofKind = (int)proof.Kind;
             request.ExecutionPhase = (int)DocumentOcrExecutionPhase.CleanupConfirmed;
             RecordCleanupEvidence(context, lease, "ocr-owned-job-v1",
-                Fingerprint($"{lease.ExecutionInstanceId:N}|{proof.Kind}|{proof.ObservedAtUtc:O}"), proof.ObservedAtUtc);
+                OwnedCleanupEvidenceFingerprint(lease.ExecutionInstanceId, proof.Kind, proof.ObservedAtUtc), proof.ObservedAtUtc);
             return new(DocumentOcrLifecycleDisposition.Applied, "document-ocr-cleanup-confirmed", lease);
         }, cancellationToken);
     }
@@ -404,6 +404,9 @@ public sealed partial class SqlDocumentOcrStore
         r.ExecutionInstanceId!.Value, new(r.SupervisorInstanceId!.Value, new(r.SupervisorProcessId!.Value,
             r.SupervisorProcessStartedAtUtc!.Value, r.ExecutionMachineFingerprint!)), r.ExecutionClaimedAtUtc!.Value, r.ExecutionDeadlineAtUtc!.Value);
     private static DocumentOcrLifecycleResult Refused(DocumentOcrLifecycleDisposition disposition) => new(disposition, $"document-ocr-{disposition.ToString().ToLowerInvariant()}");
+    internal static string OwnedCleanupEvidenceFingerprint(Guid executionId, DocumentOcrCleanupKind kind, DateTimeOffset observedAtUtc) =>
+        Fingerprint($"{executionId:N}|{kind}|{observedAtUtc:O}");
+
     private static string Fingerprint(string input) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
     internal static Guid PhaseOperation(GpuExecutorBatchHandle h, Guid executionId, string phase) =>
         new(SHA256.HashData(Encoding.UTF8.GetBytes($"ocr-lifecycle-v1|{h.DispatchId:N}|{h.BatchId:N}|{h.AdmissionGeneration}|{executionId:N}|{phase}")).AsSpan(0, 16));

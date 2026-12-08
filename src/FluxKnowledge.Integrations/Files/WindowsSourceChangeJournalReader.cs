@@ -10,6 +10,12 @@ namespace FluxKnowledge.Integrations.Files;
 /// <summary>Only query/read IOCTLs are exposed; acquisition and journal mutation are not runtime capabilities.</summary>
 public sealed class WindowsSourceChangeJournalReader : ISourceChangeJournalReader
 {
+    private readonly Action<SafeFileHandle>? _verifyVolume;
+
+    public WindowsSourceChangeJournalReader() { }
+
+    internal WindowsSourceChangeJournalReader(Action<SafeFileHandle> verifyVolume) => _verifyVolume = verifyVolume;
+
     // Win32 BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL.
     // NtCreateFile's FILE_OPEN_NO_RECALL option uses a different value.
     internal const uint ParentMetadataOpenFlags = 0x02000000 | 0x00200000 | 0x00100000;
@@ -108,11 +114,23 @@ public sealed class WindowsSourceChangeJournalReader : ISourceChangeJournalReade
         return name.ToString().ToUpperInvariant();
     }
 
-    private static SafeFileHandle OpenVolume(string path)
+    private SafeFileHandle OpenVolume(string path)
     {
         var canonical = CanonicalVolume(path);
         var handle = CreateFile(canonical.TrimEnd('\\'), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
-        if (!handle.IsInvalid) return handle;
+        if (!handle.IsInvalid)
+        {
+            try
+            {
+                _verifyVolume?.Invoke(handle);
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
         handle.Dispose();
         throw Native();
     }

@@ -1,5 +1,6 @@
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Domain.Sources;
+using FluxKnowledge.Infrastructure.SqlServer.Persistence;
 using FluxKnowledge.Integration.Tests.Support;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -8,6 +9,37 @@ namespace FluxKnowledge.Integration.Tests.Sources;
 
 public sealed partial class SourceJournalSealIntegrationTests
 {
+    [NativeSqlServerTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Early_namespace_metadata_walk_reads_only_changed_source_content(bool changed)
+    {
+        await using var scenario = await Scenario.CreateAsync(fixture.ConnectionString);
+        var quiet = Path.Combine(Path.GetDirectoryName(scenario.Path)!, "quiet.txt");
+        await File.WriteAllTextAsync(quiet, new string('b', 47));
+        var root = await scenario.ScanAsync("initial");
+        await scenario.DrainAsync();
+        var clock = scenario.Clock;
+        clock.Now += TimeSpan.FromHours(1);
+        scenario.SourceBytes = scenario.ArtifactSourceBytes = scenario.RetainedBytes = 0;
+        if (changed) scenario.Overwrite(0, (byte)'q');
+        await scenario.SignalUnknownNamespaceAsync();
+        clock.Now += TimeSpan.FromSeconds(30);
+        var control = new SqlSourceScanStore(scenario.Factory, clock, sourceJournalOptions: scenario.Options);
+        var early = Assert.IsType<ClaimedSourceScan>(await control.ClaimNextReleasedAsync("early-metadata", clock.Now, TimeSpan.FromMinutes(10), default));
+        SourceIncrementalPlan? observed = null;
+        scenario.BeforeReuse = plan => { observed = plan; return Task.CompletedTask; };
+        await scenario.RunAsync(early);
+        Assert.True(observed?.IsNamespaceSweep);
+        Assert.False(observed?.ForceFullContent);
+        Assert.Equal(changed ? 64 : 0, scenario.SourceBytes);
+        Assert.Equal(0, scenario.ArtifactSourceBytes + scenario.RetainedBytes);
+        await using var db = scenario.Factory.CreateDbContext();
+        var state = await db.SourceRootScanStates.SingleAsync(x => x.SourceRootId == root.Id.Value);
+        Assert.True(state.NamespaceComplete);
+        Assert.Null(state.EarlyReconciliationDueAtUtc);
+    }
+
     [NativeSqlServerTheory]
     [InlineData(false)]
     [InlineData(true)]

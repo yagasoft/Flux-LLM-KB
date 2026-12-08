@@ -118,7 +118,7 @@ public sealed class SqlMediaTranscriptionRegistrationStore(
             return Disposition.None;
 
         var linkedRecord = await db.PipelineRecords
-            .FromSqlInterpolated($"SELECT * FROM [PipelineRecords] WITH (UPDLOCK,HOLDLOCK,INDEX([IX_PipelineRecords_SourceRevisionId])) WHERE [SourceRevisionId] = {source.Id}")
+            .FromSqlInterpolated($"SELECT * FROM [PipelineRecords] WITH (UPDLOCK,HOLDLOCK,INDEX([IX_PipelineRecords_SourceRevisionId])) WHERE [SourceRevisionId] = {source.Id} AND [CheckpointSupersededAtUtc] IS NULL")
             .SingleOrDefaultAsync(token).ConfigureAwait(false);
         if (linkedRecord is not null)
         {

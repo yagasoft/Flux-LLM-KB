@@ -63,14 +63,19 @@ public sealed class SqlOutboxStore(
             ? ClaimCoreAsync(leaseOwner, nowUtc, leaseDuration, [PipelineOperations.ExtractVisio], request, branchId, cancellationToken)
             : ValueTask.FromResult<ClaimedDispatchMessage?>(null);
 
+    internal ValueTask<ClaimedDispatchMessage?> ClaimScheduledVisioAsync(
+        VisioScheduledWork work, string leaseOwner, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken) =>
+        ClaimCoreAsync(leaseOwner, nowUtc, leaseDuration, [PipelineOperations.ExtractVisio], null, null, cancellationToken, work);
+
     private async ValueTask<ClaimedDispatchMessage?> ClaimCoreAsync(
         string leaseOwner, DateTimeOffset nowUtc, TimeSpan leaseDuration,
         IReadOnlyCollection<string> registeredOperations, DocumentReprocessRequest? exactRequest, Guid? branchId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, VisioScheduledWork? scheduled = null)
     {
         var admission = deploymentValidationHold?.ReadAdmissionState() ?? new(false, null);
-        if (admission is { IsHeld: true, PermittedCorpusRebuildOperationId: null }) return null;
-        await SqlRepositoryWorkRecovery.ReconcileDueAsync(contextFactory, nowUtc, embeddingRuntime, cancellationToken).ConfigureAwait(false);
+        if (admission.IsHeld && (scheduled is not null || admission.PermittedCorpusRebuildOperationId is null)) return null;
+        if (scheduled is null)
+            await SqlRepositoryWorkRecovery.ReconcileDueAsync(contextFactory, nowUtc, embeddingRuntime, cancellationToken).ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseOwner);
         ArgumentNullException.ThrowIfNull(registeredOperations);
         if (leaseDuration <= TimeSpan.Zero)
@@ -112,6 +117,16 @@ public sealed class SqlOutboxStore(
                   AND [branch].[ProcessorVersion] = @processorVersion AND [branch].[State] = 2
                   AND [member].[Disposition] = 'completed')
             """;
+        if (scheduled is not null)
+        {
+            exactPredicate = $$"""
+                AND [OutboxMessages].[Id] = @selectedDispatch AND [OutboxMessages].[JobId] = @selectedJob
+                AND [OutboxMessages].[DispatchGeneration] = @selectedDispatchGeneration
+                AND [OutboxMessages].[LeaseGeneration] = @selectedDispatchLeaseGeneration
+                {{VisioScheduledClaimFence.Predicate("[OutboxMessages].[PipelineRecordId]")}}
+                """;
+        }
+        var selectedJobGeneration = scheduled is null ? string.Empty : "AND [workerJob].[LeaseGeneration] = @selectedJobGeneration";
         var sql =
             $"""
              SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
@@ -137,8 +152,10 @@ public sealed class SqlOutboxStore(
                          AND [workerJob].[SourceRevision] = [OutboxMessages].[SourceRevision]
                          AND [workerJob].[Stage] = [OutboxMessages].[Stage]
                          AND [workerJob].[Operation] = [OutboxMessages].[Operation] COLLATE Latin1_General_100_BIN2
+                         {selectedJobGeneration}
                          AND [workerJob].[DueAtUtc] <= @nowUtc
                          AND ([workerJob].[Reason] IS NULL OR [workerJob].[Reason] NOT IN ('repository-source-deferred','repository-source-blocked'))
+                         AND {VisioScheduledClaimFence.HasNativeCleanupProof("[workerJob]")}
                          AND
                          (
                              ([workerJob].[PublicState] = @workerQueued AND
@@ -221,6 +238,7 @@ public sealed class SqlOutboxStore(
             AddParameter(command, "@processorFingerprint", SqlDbType.NVarChar, exactRequest.ExpectedProcessorFingerprint, 256);
             AddParameter(command, "@processorVersion", SqlDbType.NVarChar, DocumentProcessingInput.Visio.ParentProcessorVersion, 256);
         }
+        if (scheduled is not null) VisioScheduledClaimFence.AddParameters(command, scheduled);
         AddParameter(
             command,
             "@sourceRootEnabled",
@@ -261,6 +279,7 @@ public sealed class SqlOutboxStore(
             reader.GetInt64(10));
         if (AfterClaimRead is not null) await AfterClaimRead(cancellationToken).ConfigureAwait(false);
         await reader.DisposeAsync().ConfigureAwait(false);
+        if (scheduled is not null && deploymentValidationHold?.IsHeld == true) return null;
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return claimed;
     }
@@ -268,6 +287,13 @@ public sealed class SqlOutboxStore(
     public async ValueTask ReleaseAsync(
         ClaimedDispatchMessage claim,
         DateTimeOffset dueAtUtc,
+        CancellationToken cancellationToken)
+    {
+        if (!await TryReleaseAsync(claim, dueAtUtc, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("The outbox lease was lost before it could be released.");
+    }
+
+    internal async ValueTask<bool> TryReleaseAsync(ClaimedDispatchMessage claim, DateTimeOffset dueAtUtc,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(claim);
@@ -287,11 +313,7 @@ public sealed class SqlOutboxStore(
                  """,
                 cancellationToken)
             .ConfigureAwait(false);
-        if (affected != 1)
-        {
-            throw new InvalidOperationException(
-                "The outbox lease was lost before it could be released.");
-        }
+        return affected == 1;
     }
 
     private static void AddParameter(

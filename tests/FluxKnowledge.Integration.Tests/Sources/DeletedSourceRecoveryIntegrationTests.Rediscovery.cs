@@ -99,8 +99,10 @@ public sealed partial class DeletedSourceRecoveryIntegrationTests
                 ScanOwnership = new(scenario.Claim.ScanRequest.Id, scenario.Claim.ScanRequest.Lease!)
             };
             await scenario.Scans.ConvergeBlockedRevisionAsync(scenario.Claim.SourceRoot, unretained, "synthetic-retention-error", default);
-            Assert.Null(await db.SourceRevisions.AsNoTracking().Where(source => source.Id == initial.Id)
+            Assert.NotNull(await db.SourceRevisions.AsNoTracking().Where(source => source.Id == initial.Id)
                 .Select(source => source.SuppressedAtUtc).SingleAsync());
+            Assert.Equal("source-removed", await db.Jobs.AsNoTracking().Where(row => row.Id == job.Id)
+                .Select(row => row.Reason).SingleAsync());
         }
         await scenario.ScanFilesystemAsync();
         var current = await db.SourceRevisions.AsNoTracking().SingleAsync(source => source.CanonicalPath == path);
@@ -152,7 +154,9 @@ public sealed partial class DeletedSourceRecoveryIntegrationTests
                 .SetProperty(row => row.LeaseExpiresAtUtc, DateTimeOffset.UtcNow.AddMinutes(3)));
         if (history == "owned-outbox")
             await db.OutboxMessages.Where(row => row.Id == delivery.Id).ExecuteUpdateAsync(set => set
-                .SetProperty(row => row.LeaseGeneration, 1));
+                .SetProperty(row => row.LeaseGeneration, 1)
+                .SetProperty(row => row.LeaseOwner, "unreleased-outbox")
+                .SetProperty(row => row.LeaseExpiresAtUtc, DateTimeOffset.UtcNow.AddMinutes(3)));
         if (history == "pending-content") await scenario.PendingAsync(name, false);
         if (history == "changed-after-capture") await File.AppendAllTextAsync(path, "Later edit.");
 

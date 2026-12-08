@@ -45,13 +45,13 @@ internal static partial class SqlDocumentInputRecovery
                               select new { Activity = activity, Branch = branch }).ToArrayAsync(token).ConfigureAwait(false);
         if (existing.Length != 0)
         {
-            if (existing.Length != 1 || !TryRead(existing[0].Activity, out var proof) || proof.Binding.FailedJobId != jobId ||
-                proof.Binding.InputSha256 != request.ExpectedInputSha256 || proof.Binding.ConfigurationRevision != request.ExpectedRootConfigurationRevision ||
-                proof.Binding.ProcessorFingerprint != descriptor.ProcessorFingerprint ||
-                !await BindingIsCurrentAsync(db, existing[0].Activity.Id, token).ConfigureAwait(false))
+            var matching = existing.Where(row => TryRead(row.Activity, out var proof) && proof.Binding.FailedJobId == jobId &&
+                proof.Binding.InputSha256 == request.ExpectedInputSha256 && proof.Binding.ConfigurationRevision == request.ExpectedRootConfigurationRevision &&
+                proof.Binding.ProcessorFingerprint == descriptor.ProcessorFingerprint).Take(2).ToArray();
+            if (matching.Length != 1 || !await BindingIsCurrentAsync(db, matching[0].Activity.Id, token).ConfigureAwait(false))
                 return DocumentReprocessRequestResult.NotEligible;
             await transaction.CommitAsync(token).ConfigureAwait(false);
-            return new(false, true, existing[0].Branch.Id);
+            return new(false, true, matching[0].Branch.Id);
         }
         var candidate = await ReadCandidateAsync(db, request, sourceAdmission, requireCurrentAdmission: false, token).ConfigureAwait(false);
         if (candidate is null) return DocumentReprocessRequestResult.NotEligible;
@@ -62,17 +62,20 @@ internal static partial class SqlDocumentInputRecovery
     }
 
     internal static async Task<ReprocessCandidate?> ReadCandidateAsync(FluxKnowledgeDbContext db,
-        DocumentReprocessRequest request, ISourceWorkAdmission? sourceAdmission, bool requireCurrentAdmission, CancellationToken token)
+        DocumentReprocessRequest request, ISourceWorkAdmission? sourceAdmission, bool requireCurrentAdmission, CancellationToken token,
+        bool sourceRediscovery = false)
     {
         if (request.SourceRevisionId.Value == Guid.Empty || request.FailedExtractJobId is not { } jobId || jobId == Guid.Empty ||
             request.ExpectedRootConfigurationRevision is not > 0 || !TryGetDescriptor(request.ExpectedProcessorFingerprint, out var descriptor))
             return null;
         var binding = await ReadSettledFailureAsync(db, request.SourceRevisionId.Value, request.ExpectedInputSha256,
             request.ExpectedRootConfigurationRevision!.Value, descriptor.ProcessorFingerprint, jobId, null, token,
-            allowNoResultTransition: true).ConfigureAwait(false);
+            allowNoResultTransition: !sourceRediscovery, sourceRediscovery: sourceRediscovery).ConfigureAwait(false);
         if (binding is null || await db.SourceActivityRelations.AnyAsync(value => value.PredecessorActivityId == binding.PredecessorActivityId, token).ConfigureAwait(false))
             return null;
-        if (await (from relation in db.SourceActivityRelations
+        // Manual recovery still admits one command per owner. A confirmed new
+        // source retirement may advance the chain's current predecessor once.
+        if (!sourceRediscovery && await (from relation in db.SourceActivityRelations
                    join activity in db.SourceActivities on relation.SuccessorActivityId equals activity.Id
                    where activity.SourceRevisionId == binding.ParentRevisionId && relation.RelationshipKind == ParentRelationship &&
                          relation.ReasonCode == DocumentProcessingInput.DocumentRecoveryVersion
@@ -90,7 +93,9 @@ internal static partial class SqlDocumentInputRecovery
         var binding = candidate.Binding;
         if (!TryGetDescriptor(binding.ProcessorFingerprint, out var descriptor))
             throw new InvalidOperationException("The exact document processor descriptor is required.");
-        if (binding.NoResult is not null)
+        if (binding.FailureReason == RediscoveredSourceReason)
+            await SealRetiredDeliveryAsync(db, binding, now, token).ConfigureAwait(false);
+        else if (binding.NoResult is not null)
             await TerminaliseNoResultAsync(db, binding, token).ConfigureAwait(false);
 
         var activityId = Guid.NewGuid(); var branchId = Guid.NewGuid();
@@ -155,7 +160,8 @@ internal static partial class SqlDocumentInputRecovery
             !await db.SourceActivityRelations.AnyAsync(value => value.PredecessorActivityId == proof.Binding.PredecessorActivityId &&
                 value.SuccessorActivityId == activityId && value.RelationshipKind == ParentRelationship && value.ReasonCode == proof.Version, token).ConfigureAwait(false)) return false;
         var current = await ReadSettledFailureAsync(db, proof.Binding.ParentRevisionId, proof.Binding.InputSha256,
-            proof.Binding.ConfigurationRevision, proof.Binding.ProcessorFingerprint, proof.Binding.FailedJobId, branch.Id, token).ConfigureAwait(false);
+            proof.Binding.ConfigurationRevision, proof.Binding.ProcessorFingerprint, proof.Binding.FailedJobId, branch.Id, token,
+            sourceRediscovery: proof.Binding.FailureReason == RediscoveredSourceReason).ConfigureAwait(false);
         return current == proof.Binding;
     }
 
@@ -198,7 +204,8 @@ internal static partial class SqlDocumentInputRecovery
     }
 
     private static async Task<FailureBinding?> ReadSettledFailureAsync(FluxKnowledgeDbContext db, Guid parentId, string hash, long configuration,
-        string processorFingerprint, Guid jobId, Guid? recoveryBranchId, CancellationToken token, bool allowNoResultTransition = false)
+        string processorFingerprint, Guid jobId, Guid? recoveryBranchId, CancellationToken token, bool allowNoResultTransition = false,
+        bool sourceRediscovery = false)
     {
         if (db.Database.CurrentTransaction is null) throw new InvalidOperationException("Document recovery requires a fenced transaction.");
         if (!TryGetDescriptor(processorFingerprint, out var descriptor)) return null;
@@ -223,7 +230,9 @@ internal static partial class SqlDocumentInputRecovery
             !string.Equals(artifact.StoreRelativePath, Path.Combine("sha256", hash[..2], hash + ".bin"), StringComparison.OrdinalIgnoreCase)) return null;
         var job = await db.Jobs.SingleOrDefaultAsync(value => value.Id == jobId, token).ConfigureAwait(false);
         var noResultTransition = allowNoResultTransition && job is { PublicState: (int)PublicJobState.GpuProcessing, Reason: null };
-        var noResult = noResultTransition || job?.Reason == NoResultReason;
+        if (sourceRediscovery && (job is not { PublicState: (int)PublicJobState.Failed, Reason: RediscoveredSourceReason, ErrorDetails: null } ||
+            await db.CorpusRebuildSupersededJobs.AnyAsync(value => value.JobId == jobId, token).ConfigureAwait(false))) return null;
+        var noResult = noResultTransition || job?.Reason == NoResultReason || sourceRediscovery;
         if (job is null || job.Stage != (int)PipelineStage.Extract || job.Operation != PipelineOperations.ExtractDocument ||
             !noResultTransition && (job.PublicState != (int)PublicJobState.Failed ||
                 !(job.Reason == RuntimeFailure || !pdf && job.Reason == DimensionFailure || pdf && job.Reason == EncryptedPdfFailure || noResult)) ||
@@ -232,6 +241,7 @@ internal static partial class SqlDocumentInputRecovery
             !noResult && await db.OutboxMessages.AnyAsync(value => value.JobId == jobId && (value.DispatchedAtUtc == null || value.LeaseOwner != null || value.LeaseExpiresAtUtc != null), token).ConfigureAwait(false)) return null;
         var record = await db.PipelineRecords.SingleOrDefaultAsync(value => value.Id == job.PipelineRecordId, token).ConfigureAwait(false);
         if (record is null || record.IsDeleted || record.CompletionCriteriaMet || record.CurrentStage != (int)PipelineStage.Extract ||
+            (sourceRediscovery && (record.CheckpointSupersededAtUtc is not null || record.RepositoryRecoveryBindingJson is not null)) ||
             record.Revision != job.SourceRevision || record.ContentHash != hash || record.SourceRevisionId is null ||
             await db.Jobs.AnyAsync(value => value.PipelineRecordId == record.Id && value.SourceRevision == record.Revision && value.Id != jobId, token).ConfigureAwait(false) ||
             await db.Artifacts.AnyAsync(value => value.PipelineRecordId == record.Id && value.SourceRevision == record.Revision, token).ConfigureAwait(false)) return null;
@@ -239,7 +249,8 @@ internal static partial class SqlDocumentInputRecovery
         if (child is null || child.ParentSourceRevisionId != parentId || child.SourceRootId != root.Id || child.SuppressedAtUtc is not null || child.OriginKind != 2 ||
             child.Classification != contract.Classification || (pdf ? child.Extension != ".pdf" : child.Extension is not (".jpg" or ".png")) ||
             child.ContentSha256 != hash || child.ByteLength != parent.ByteLength ||
-            await db.PipelineRecords.CountAsync(value => value.SourceRevisionId == child.Id, token).ConfigureAwait(false) != 1) return null;
+            await db.PipelineRecords.CountAsync(value => value.SourceRevisionId == child.Id && value.CheckpointSupersededAtUtc == null,
+                token).ConfigureAwait(false) != 1) return null;
         var members = await (from member in db.SourceProcessorBranchMembers
                              join branch in db.SourceProcessorBranches on member.BranchId equals branch.Id
                              join activity in db.SourceActivities on branch.SourceActivityId equals activity.Id
@@ -248,11 +259,21 @@ internal static partial class SqlDocumentInputRecovery
                              select new { Member = member, Branch = branch, Activity = activity }).Take(2).ToArrayAsync(token).ConfigureAwait(false);
         if (members.Length != 1) return null;
         var owner = members[0];
+        RecoveryProof? priorRecovery = null;
+        if (owner.Activity.DescriptorFingerprint != descriptor.ProcessorFingerprint)
+        {
+            if (!sourceRediscovery || !TryRead(owner.Activity, out var proof) ||
+                proof.RecoveryBranchId != owner.Branch.Id || !IsSupportedPredecessor(proof.Binding, pdf) ||
+                proof.Binding.RootId != root.Id || proof.Binding.ConfigurationRevision != configuration ||
+                proof.Binding.ProcessorFingerprint != descriptor.ProcessorFingerprint || proof.Binding.FailedJobId == jobId ||
+                proof.Binding.FailedChildRevisionId == child.Id) return null;
+            priorRecovery = proof;
+        }
         if (owner.Branch.InputSha256 != hash || owner.Branch.State != (int)RetainedProcessorBranchState.Completed || owner.Branch.CompletedMemberCount != 1 ||
             owner.Branch.CompletionReceiptFingerprint is null || owner.Branch.LeaseOwner is not null || owner.Branch.LeaseExpiresAtUtc is not null ||
             owner.Activity.SourceRevisionId != parentId || owner.Activity.InputFingerprint != hash || owner.Activity.ProcessorVersion != descriptor.ProcessorVersion ||
             owner.Activity.ActivityKind != (int)SourceActivityKind.TextExtraction || owner.Activity.ExecutionClass != (int)ExecutionClass.InProcess ||
-            owner.Activity.DescriptorFingerprint != descriptor.ProcessorFingerprint || owner.Activity.ResultingPipelineRecordId is not null || owner.Activity.ResultingPipelineRecordRevision is not null ||
+            owner.Activity.ResultingPipelineRecordId is not null || owner.Activity.ResultingPipelineRecordRevision is not null ||
             owner.Member.Disposition != "completed" || owner.Member.ByteLength != parent.ByteLength || owner.Member.ChildSourceActivityId is null ||
             await db.SourceProcessorBranchMembers.CountAsync(value => value.BranchId == owner.Branch.Id, token).ConfigureAwait(false) != 1 ||
             await db.SourceProcessorAttempts.AnyAsync(value => value.BranchId == owner.Branch.Id && value.FinishedAtUtc == null, token).ConfigureAwait(false) ||
@@ -263,13 +284,27 @@ internal static partial class SqlDocumentInputRecovery
         var childArtifact = await db.SourceArtifacts.SingleOrDefaultAsync(value => value.SourceRevisionId == child.Id, token).ConfigureAwait(false);
         if (childActivity is null || childActivity.SourceRevisionId != child.Id ||
             (noResultTransition ? childActivity.State is not ((int)SourceActivityState.Pending) and not ((int)SourceActivityState.Running) :
-                childActivity.State != (int)SourceActivityState.FailedTerminal || childActivity.Reason != job.Reason) ||
+                childActivity.State != (int)(sourceRediscovery ? SourceActivityState.CancelledSuperseded : SourceActivityState.FailedTerminal) ||
+                childActivity.Reason != job.Reason) ||
             childActivity.ActivityKind != (int)SourceActivityKind.DocumentParsing || childActivity.ExecutionClass != (int)ExecutionClass.InProcess ||
             childActivity.ProcessorVersion != contract.ProcessorVersion || childActivity.DescriptorFingerprint != contract.ProcessorFingerprint ||
             childActivity.ResultingPipelineRecordId != record.Id || childActivity.ResultingPipelineRecordRevision != record.Revision || childActivity.InputFingerprint != hash ||
             childArtifact is null || childArtifact.ContentSha256 != hash || childArtifact.ByteLength != parent.ByteLength || childArtifact.StoreRelativePath != artifact.StoreRelativePath) return null;
-        var ordinaryClaim = new RetainedProcessorClaim(owner.Branch.Id, new(parentId), parent.StableSourceIdentity, hash, "binding-proof", 1, DateTimeOffset.MaxValue);
-        var identity = pdf ? DocumentProcessingInput.CreatePdfIdentity(ordinaryClaim) : DocumentProcessingInput.CreateImageIdentity(ordinaryClaim, child.Extension);
+        if (priorRecovery is not null && (!await db.SourceActivityRelations.AnyAsync(relation => relation.PredecessorActivityId == priorRecovery.Binding.PredecessorActivityId &&
+                relation.SuccessorActivityId == owner.Activity.Id && relation.RelationshipKind == ParentRelationship && relation.ReasonCode == priorRecovery.Version, token).ConfigureAwait(false) ||
+            !await db.SourceActivityRelations.AnyAsync(relation => relation.PredecessorActivityId == priorRecovery.Binding.FailedChildActivityId &&
+                relation.SuccessorActivityId == childActivity.Id && relation.RelationshipKind == DocumentProcessingInput.DocumentRecoveryChildRelationship &&
+                relation.ReasonCode == priorRecovery.Version, token).ConfigureAwait(false))) return null;
+        var manualAncestor = priorRecovery switch
+        {
+            null => null,
+            { Binding.FailureReason: RediscoveredSourceReason } => priorRecovery.Binding.ManualAncestor,
+            _ => new ManualRecoveryAncestor(priorRecovery.Binding.FailedChildActivityId, childActivity.Id,
+                priorRecovery.Binding.FailedJobId, priorRecovery.Binding.FailureReason)
+        };
+        var priorClaim = new RetainedProcessorClaim(owner.Branch.Id, new(parentId), parent.StableSourceIdentity, hash, "binding-proof", 1, DateTimeOffset.MaxValue)
+            { DocumentRecoveryId = priorRecovery?.RecoveryActivityId };
+        var identity = pdf ? DocumentProcessingInput.CreatePdfIdentity(priorClaim) : DocumentProcessingInput.CreateImageIdentity(priorClaim, child.Extension);
         var receiptFingerprint = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             $"completed:{identity.MemberFingerprint}:{hash}:{parent.ByteLength}")));
         if (owner.Member.MemberFingerprint != identity.MemberFingerprint || child.StableSourceIdentity != identity.StableSourceIdentity ||
@@ -284,7 +319,8 @@ internal static partial class SqlDocumentInputRecovery
         if (noResult)
         {
             if (requests.Length != 1) return null;
-            var unknown = await ReadSettledNoResultAsync(db, requests[0], job, record, child.Id, noResultTransition, token).ConfigureAwait(false);
+            var unknown = await ReadSettledNoResultAsync(db, requests[0], job, record, child.Id, noResultTransition,
+                sourceRediscovery, sealRetiredDelivery: sourceRediscovery && recoveryBranchId is null, token).ConfigureAwait(false);
             return unknown is null ? null : Bind(null, unknown);
         }
         if (job.Reason == EncryptedPdfFailure)
@@ -331,8 +367,8 @@ internal static partial class SqlDocumentInputRecovery
             Convert.ToHexStringLower(digest), request.ModelRuntimeKey, request.SettingsFingerprint));
 
         FailureBinding Bind(NativeBinding? native, SettledNoResultBinding? unknown = null) => new(root.Id, configuration, parentId, hash, parent.ByteLength, artifact.Id,
-            descriptor.ProcessorFingerprint, unknown is null ? job.Reason! : NoResultReason, owner.Activity.Id, owner.Branch.Id, owner.Member.Id,
-            owner.Member.MemberFingerprint, child.Id, childActivity.Id, record.Id, record.Revision, jobId, native, unknown);
+            descriptor.ProcessorFingerprint, unknown is null || sourceRediscovery ? job.Reason! : NoResultReason, owner.Activity.Id, owner.Branch.Id, owner.Member.Id,
+            owner.Member.MemberFingerprint, child.Id, childActivity.Id, record.Id, record.Revision, jobId, native, unknown, manualAncestor);
     }
 
     private static bool IsSettledFailureResult(string json, string? expectedReason)
@@ -346,6 +382,15 @@ internal static partial class SqlDocumentInputRecovery
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException) { return false; }
     }
+
+    private static bool IsSupportedPredecessor(FailureBinding binding, bool pdf) => binding.FailureReason switch
+    {
+        RediscoveredSourceReason or NoResultReason => binding.NoResult is not null && binding.Native is null,
+        RuntimeFailure => binding.Native is not null && binding.NoResult is null,
+        DimensionFailure => !pdf && binding.Native is not null && binding.NoResult is null,
+        EncryptedPdfFailure => pdf && binding.Native is null && binding.NoResult is null,
+        _ => false
+    };
 
     private static bool TryGetDescriptor(string fingerprint, out SourceCapabilityDescriptor descriptor)
     {
@@ -372,7 +417,8 @@ internal static partial class SqlDocumentInputRecovery
     internal sealed record FailureBinding(Guid RootId, long ConfigurationRevision, Guid ParentRevisionId, string InputSha256, long ByteLength,
         Guid ParentArtifactId, string ProcessorFingerprint, string FailureReason, Guid PredecessorActivityId, Guid PredecessorBranchId, Guid PredecessorMemberId, string PredecessorMemberFingerprint,
         Guid FailedChildRevisionId, Guid FailedChildActivityId, Guid FailedPipelineRecordId, long FailedPipelineRevision, Guid FailedJobId, NativeBinding? Native,
-        SettledNoResultBinding? NoResult = null);
+        SettledNoResultBinding? NoResult = null, ManualRecoveryAncestor? ManualAncestor = null);
+    internal sealed record ManualRecoveryAncestor(Guid FailedActivityId, Guid FirstSuccessorActivityId, Guid FailedJobId, string FailureReason);
     internal sealed record NativeBinding(Guid MiniTaskId, Guid BatchId, long AdmissionGeneration, Guid DispatchId, Guid ResultReceiptOperationId, string ResultDigest,
         string ModelRuntimeKey, string SettingsFingerprint);
 }

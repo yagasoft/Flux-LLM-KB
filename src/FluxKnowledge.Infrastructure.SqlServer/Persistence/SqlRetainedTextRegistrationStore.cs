@@ -12,10 +12,13 @@ using FluxKnowledge.Domain.Pipeline;
 using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence.Entities;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence.Configurations;
+using FluxKnowledge.Infrastructure.SqlServer.Workers;
 using FluxKnowledge.Integrations.Files;
 using Microsoft.EntityFrameworkCore;
 
 namespace FluxKnowledge.Infrastructure.SqlServer.Persistence;
+
+internal sealed record VisioRetainedInputRefusal(long ByteLength, Guid? ArtifactId, byte[]? ArtifactGeneration);
 
 /// <summary>Atomically binds one retained text activity to the established pipeline Job/outbox path.</summary>
 public sealed class SqlRetainedTextRegistrationStore(
@@ -62,20 +65,10 @@ public sealed class SqlRetainedTextRegistrationStore(
             return null;
         }
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var activity = await (from branch in context.SourceProcessorBranches
-                              join member in context.SourceProcessorBranchMembers on branch.Id equals member.BranchId
-                              join input in context.SourceRevisions on member.ChildSourceRevisionId equals input.Id
-                              join row in context.SourceActivities on member.ChildSourceActivityId equals row.Id
-                              where branch.Id == branchId && branch.SourceRevisionId == request.SourceRevisionId.Value &&
-                                    branch.InputSha256 == request.ExpectedInputSha256 && branch.State == (int)RetainedProcessorBranchState.Completed &&
-                                    branch.ProcessorFingerprint == request.ExpectedProcessorFingerprint &&
-                                    branch.ProcessorVersion == DocumentProcessingInput.Visio.ParentProcessorVersion &&
-                                    member.Disposition == "completed" && input.ParentSourceRevisionId == branch.SourceRevisionId &&
-                                    input.ContentSha256 == request.ExpectedInputSha256 && input.Classification == DocumentProcessingInput.VisioClassification &&
-                                    input.Extension == ".vsdx" && input.OriginKind == 2 && row.SourceRevisionId == input.Id &&
-                                    row.ProcessorVersion == DocumentProcessingInput.VisioProcessorVersion &&
-                                    row.DescriptorFingerprint == DocumentProcessingInput.VisioProcessorFingerprint
-                              select row).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        var activity = await ReadVisioBranchInputs(context)
+            .Where(input => input.BranchId == branchId && input.OwnerId == request.SourceRevisionId.Value &&
+                input.ContentHash == request.ExpectedInputSha256)
+            .Select(input => input.Activity).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
         if (activity is null) return null;
         if (activity.ResultingPipelineRecordId is not null) return activity.ResultingPipelineRecordId;
         var restored = SourceActivity.Restore(new SourceActivityId(activity.Id), new SourceRevisionId(activity.SourceRevisionId),
@@ -85,6 +78,95 @@ public sealed class SqlRetainedTextRegistrationStore(
         _ = await RegisterAsync(restored, cancellationToken).ConfigureAwait(false);
         return await context.SourceActivities.AsNoTracking().Where(row => row.Id == activity.Id)
             .Select(row => row.ResultingPipelineRecordId).SingleAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static IQueryable<VisioBranchInput> ReadVisioBranchInputs(FluxKnowledgeDbContext context) =>
+        from branch in context.SourceProcessorBranches
+        join owner in context.SourceRevisions on branch.SourceRevisionId equals owner.Id
+        join root in context.SourceRootConfigurations on owner.SourceRootId equals root.Id
+        join member in context.SourceProcessorBranchMembers on branch.Id equals member.BranchId
+        join input in context.SourceRevisions on member.ChildSourceRevisionId equals input.Id
+        join activity in context.SourceActivities on member.ChildSourceActivityId equals activity.Id
+        where owner.OriginKind == 0 && owner.Extension == ".vsdx" && owner.SuppressedAtUtc == null &&
+              owner.ContentSha256 == branch.InputSha256 && owner.SourceRootId == input.SourceRootId &&
+              root.State == (int)SourceRootState.Enabled &&
+              branch.State == (int)RetainedProcessorBranchState.Completed &&
+              branch.ProcessorFingerprint == DocumentProcessingInput.Visio.ParentProcessorFingerprint &&
+              branch.ProcessorVersion == DocumentProcessingInput.Visio.ParentProcessorVersion &&
+              member.Disposition == "completed" && input.ParentSourceRevisionId == branch.SourceRevisionId &&
+              input.SuppressedAtUtc == null && input.ContentSha256 == branch.InputSha256 &&
+              input.Classification == DocumentProcessingInput.VisioClassification && input.Extension == ".vsdx" &&
+              input.OriginKind == 2 && activity.SourceRevisionId == input.Id &&
+              activity.ActivityKind == (int)SourceActivityKind.DocumentParsing &&
+              activity.ExecutionClass == (int)ExecutionClass.InProcess &&
+              EF.Functions.Collate(activity.InputFingerprint, SchemaConfiguration.SchedulerFenceCollation) ==
+              EF.Functions.Collate(input.ContentSha256, SchemaConfiguration.SchedulerFenceCollation) &&
+              activity.ProcessorVersion == DocumentProcessingInput.VisioProcessorVersion &&
+              activity.DescriptorFingerprint == DocumentProcessingInput.VisioProcessorFingerprint
+        select new VisioBranchInput
+        {
+            RootId = root.Id, RootConfigurationRevision = root.ConfigurationRevision,
+            BranchId = branch.Id, BranchGeneration = branch.LeaseGeneration, OwnerId = owner.Id,
+            OwnerDiscoveredAtUtc = owner.DiscoveredAtUtc, ContentHash = branch.InputSha256, InputId = input.Id,
+            MemberId = member.Id, PreparationActivityId = branch.SourceActivityId, Activity = activity
+        };
+
+    internal sealed class VisioBranchInput
+    {
+        public Guid BranchId { get; init; }
+        public long BranchGeneration { get; init; }
+        public Guid RootId { get; init; }
+        public long RootConfigurationRevision { get; init; }
+        public Guid OwnerId { get; init; }
+        public DateTimeOffset OwnerDiscoveredAtUtc { get; init; }
+        public required string ContentHash { get; init; }
+        public Guid InputId { get; init; }
+        public Guid MemberId { get; init; }
+        public Guid PreparationActivityId { get; init; }
+        public required SourceActivityEntity Activity { get; init; }
+    }
+
+    internal async ValueTask<(VisioScheduledWork? Work, string Reason, string Disposition, VisioRetainedInputRefusal? RetainedInput)> RegisterScheduledVisioAsync(
+        VisioScheduledWork selected, CancellationToken cancellationToken)
+    {
+        await using var strategyContext = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            var input = await ReadVisioBranchInputs(context).Where(row => row.BranchId == selected.BranchId &&
+                    row.MemberId == selected.MemberId && row.InputId == selected.InputId && row.Activity.Id == selected.ActivityId)
+                .Select(row => row.Activity).AsNoTracking().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (input is null)
+                return ((VisioScheduledWork?)null, "visio-binding-changed", "stale", (VisioRetainedInputRefusal?)null);
+            var restored = SourceActivity.Restore(new SourceActivityId(input.Id), new SourceRevisionId(input.SourceRevisionId),
+                (SourceActivityKind)input.ActivityKind, (ExecutionClass)input.ExecutionClass, input.ProcessorVersion,
+                input.InputFingerprint, input.RequiredCapability, (SourceActivityState)input.State, input.Reason,
+                descriptorFingerprint: input.DescriptorFingerprint);
+            var registration = new ScheduledRegistration(selected);
+            _ = await RegisterOnceAsync(context, restored, null, cancellationToken, registration).ConfigureAwait(false);
+            if (registration.Result is null)
+                return (null, registration.Reason, registration.Disposition, registration.RetainedInput);
+            return (registration.Result, "visio-registered", "completed", null);
+        }).ConfigureAwait(false);
+    }
+
+    private sealed class ScheduledRegistration(VisioScheduledWork selected)
+    {
+        public VisioScheduledWork Selected { get; } = selected;
+        public VisioScheduledWork? Result { get; private set; }
+        public string Reason { get; set; } = "visio-registration-deferred";
+        public string Disposition { get; set; } = "deferred";
+        public VisioRetainedInputRefusal? RetainedInput { get; private set; }
+
+        public void Link(SourceActivityEntity activity, VisioScheduledDelivery delivery) =>
+            Result = Selected with { IsLinked = true, ActivityGeneration = activity.RowVersion, Delivery = delivery };
+
+        public void RequireAttention(string reason, SourceRevisionEntity input, SourceArtifactEntity? artifact)
+        {
+            Reason = reason;
+            Disposition = "attention";
+            RetainedInput = new(input.ByteLength, artifact?.Id, artifact?.RowVersion);
+        }
     }
 
     public async ValueTask<int> ReplayAsync(
@@ -231,7 +313,8 @@ public sealed class SqlRetainedTextRegistrationStore(
         FluxKnowledgeDbContext context,
         SourceActivity activity,
         RegisteredSourceCapability? replayCapability,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ScheduledRegistration? scheduled = null)
     {
         var rootId = await context.SourceRevisions.AsNoTracking().Where(value => value.Id == activity.SourceRevisionId.Value)
             .Select(value => (Guid?)value.SourceRootId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
@@ -251,6 +334,41 @@ public sealed class SqlRetainedTextRegistrationStore(
             .FromSqlInterpolated($"SELECT * FROM [SourceArtifacts] WITH (UPDLOCK, HOLDLOCK, INDEX([IX_SourceArtifacts_SourceRevisionId])) WHERE [SourceRevisionId] = {activity.SourceRevisionId.Value}")
             .SingleOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
+        if (scheduled is not null)
+        {
+            var selected = scheduled.Selected;
+            var bindingCurrent = await ReadVisioBranchInputs(context).AnyAsync(input =>
+                input.OwnerId == selected.Request.SourceRevisionId.Value && input.ContentHash == selected.Request.ExpectedInputSha256 &&
+                input.RootId == selected.RootId && input.RootConfigurationRevision == selected.RootConfigurationRevision &&
+                input.BranchId == selected.BranchId && input.BranchGeneration == selected.BranchGeneration &&
+                input.MemberId == selected.MemberId && input.InputId == selected.InputId && input.Activity.Id == selected.ActivityId &&
+                input.Activity.RowVersion == selected.ActivityGeneration && input.Activity.State == (int)SourceActivityState.Pending &&
+                input.Activity.ResultingPipelineRecordId == null &&
+                !context.DocumentPublications.Any(publication => publication.OwnerSourceRevisionId == input.OwnerId) &&
+                VisioDocumentPipelineRunner.ReadEligiblePreparations(context).Any(row =>
+                    row.Id == input.PreparationActivityId && row.SourceRevisionId == input.OwnerId),
+                cancellationToken).ConfigureAwait(false);
+            if (!bindingCurrent || sourceRevision is null)
+            {
+                scheduled.Reason = "visio-binding-changed";
+                scheduled.Disposition = "stale";
+                return false;
+            }
+            if (sourceRevision.ByteLength is < 0 or > MaximumDocumentInputBytes)
+            {
+                scheduled.RequireAttention("visio-input-size-unsupported", sourceRevision, artifact);
+                return false;
+            }
+            if (artifact is null || artifact.ByteLength != sourceRevision.ByteLength ||
+                !string.Equals(artifact.ContentSha256, sourceRevision.ContentSha256, StringComparison.Ordinal) ||
+                !string.Equals(artifact.StoreRelativePath,
+                    Path.Combine("sha256", selected.Request.ExpectedInputSha256[..2], $"{selected.Request.ExpectedInputSha256}.bin"),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                scheduled.RequireAttention("visio-retained-artifact-binding-invalid", sourceRevision, artifact);
+                return false;
+            }
+        }
         DocumentProcessingContract? documentContract = null;
         if (sourceRevision is not null && DocumentProcessingInput.TryGetContract(
                 sourceRevision.Classification, sourceRevision.Extension, out var resolvedDocumentContract))
@@ -405,18 +523,43 @@ public sealed class SqlRetainedTextRegistrationStore(
         }
 
         var linkedRecords = await context.PipelineRecords
-            .FromSqlInterpolated($"SELECT * FROM [PipelineRecords] WITH (UPDLOCK, HOLDLOCK, INDEX([IX_PipelineRecords_SourceRevisionId])) WHERE [SourceRevisionId] = {sourceRevision.Id}")
+            .FromSqlInterpolated($"SELECT * FROM [PipelineRecords] WITH (UPDLOCK, HOLDLOCK, INDEX([IX_PipelineRecords_SourceRevisionId])) WHERE [SourceRevisionId] = {sourceRevision.Id} AND [CheckpointSupersededAtUtc] IS NULL")
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         var existingRecord = linkedRecords.SingleOrDefault()
-            ?? await context.PipelineRecords.SingleOrDefaultAsync(record => record.SourceRevisionId == sourceRevision.Id, cancellationToken)
+            ?? await context.PipelineRecords.SingleOrDefaultAsync(record => record.SourceRevisionId == sourceRevision.Id &&
+                record.CheckpointSupersededAtUtc == null, cancellationToken)
             .ConfigureAwait(false);
         if (existingRecord is not null)
         {
+            if (scheduled is not null)
+            {
+                var delivery = scheduled.Selected.Delivery;
+                if (delivery is null || existingRecord.Id != delivery.RecordId || existingRecord.Revision != delivery.RecordRevision ||
+                    existingRecord.IsDeleted || existingRecord.CurrentStage != (int)PipelineStage.Extract ||
+                    !string.Equals(existingRecord.ContentHash, scheduled.Selected.Request.ExpectedInputSha256, StringComparison.Ordinal) ||
+                    !await context.OutboxMessages.AnyAsync(row => row.Id == delivery.DispatchId &&
+                        row.JobId == delivery.JobId && row.PipelineRecordId == delivery.RecordId &&
+                        row.DispatchGeneration == delivery.DispatchGeneration && row.LeaseGeneration == delivery.DispatchLeaseGeneration &&
+                        row.DispatchedAtUtc == null && context.Jobs.Any(job => job.Id == delivery.JobId &&
+                            job.LeaseGeneration == delivery.JobLeaseGeneration), cancellationToken).ConfigureAwait(false))
+                {
+                    scheduled.Reason = "visio-delivery-changed";
+                    scheduled.Disposition = "stale";
+                    return false;
+                }
+            }
             durableActivity.ResultingPipelineRecordId = existingRecord.Id;
             durableActivity.ResultingPipelineRecordRevision = existingRecord.Revision;
             durableActivity.UpdatedAtUtc = timeProvider.GetUtcNow();
             await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            if (scheduled is not null) scheduled.Link(durableActivity, scheduled.Selected.Delivery!);
+            return false;
+        }
+        if (scheduled?.Selected.Delivery is not null)
+        {
+            scheduled.Reason = "visio-delivery-changed";
+            scheduled.Disposition = "stale";
             return false;
         }
 
@@ -506,6 +649,7 @@ public sealed class SqlRetainedTextRegistrationStore(
             Details: new { revision, sourceActivity = true }));
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        scheduled?.Link(durableActivity, new VisioScheduledDelivery(recordId, revision, jobId, 0, dispatchId, 0, 0));
         return true;
     }
 

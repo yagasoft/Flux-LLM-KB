@@ -33,7 +33,7 @@ internal sealed class SourceJournalOperator(SourceJournalOptions options, ISourc
         {
             var capability = await reader.QueryAsync(volume, deadline.Token);
             if (!IdentityComparer.Equals(volume, capability.VolumeIdentity))
-                return new("The journal returned a different volume identity. Check the app and helper configuration.");
+                return new("The journal returned a different volume identity. Check the configured volume and retry.");
             var cursor = new JournalCursor(capability.VolumeIdentity, capability.JournalId, capability.NextUsn);
             var page = await reader.ReadAsync(cursor, 65536, deadline.Token);
             if (page.Start != cursor || page.Next.VolumeIdentity != cursor.VolumeIdentity ||
@@ -43,7 +43,9 @@ internal sealed class SourceJournalOperator(SourceJournalOptions options, ISourc
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new("Journal access timed out. Check that the volume is online and the protected helper is running.");
+            return new(UsesProtectedHelper
+                ? "Journal access timed out. Check that the volume is online and the protected helper is running."
+                : "Journal access timed out. Check that the volume is online and retry.");
         }
         catch (SourceJournalGapException)
         {
@@ -58,18 +60,26 @@ internal sealed class SourceJournalOperator(SourceJournalOptions options, ISourc
                 "SourceJournalHelperUnavailable" => "The protected helper could not read the journal. Check the helper and Windows journal status.",
                 "journal-inactive" => "Windows reports that the USN journal is inactive. Ask a Windows administrator to check journal provisioning for this volume.",
                 "journal-deleting" => "Windows is deleting the USN journal. Wait for Windows to finish, then check the volume again.",
-                "volume-access-denied" => "Windows denied access to the volume journal. Check the approved helper identity with a Windows administrator.",
+                "volume-access-denied" => UsesProtectedHelper
+                    ? "Windows denied access to the volume journal. Check the approved helper identity with a Windows administrator."
+                    : "Windows denied access to the volume journal. Check the IIS worker identity with a Windows administrator.",
                 "volume-unavailable" => "Windows could not open the volume. Restore the expected local volume and check again.",
-                _ => "The journal could not be read. Check the volume and the protected helper installation."
+                _ => UsesProtectedHelper
+                    ? "The journal could not be read. Check the volume and the protected helper installation."
+                    : "The journal could not be read. Check the volume and IIS worker identity."
             });
         }
         catch (UnauthorizedAccessException)
         {
-            return new("Windows denied journal transport access. Ask a Windows administrator to check the helper and indexing identity.");
+            return new(UsesProtectedHelper
+                ? "Windows denied journal transport access. Ask a Windows administrator to check the helper and indexing identity."
+                : "Windows denied journal access. Ask a Windows administrator to check the IIS worker identity.");
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or ArgumentException)
         {
-            return new("The journal transport response or configuration is invalid. Check that the app and helper releases match.");
+            return new(UsesProtectedHelper
+                ? "The journal transport response or configuration is invalid. Check that the app and helper releases match."
+                : "The journal response or volume configuration is invalid. Check the configured volume.");
         }
     }
 

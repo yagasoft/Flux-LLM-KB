@@ -45,6 +45,9 @@ public sealed partial class SqlSourceIncrementalCoordinator(
             var current = await RequireOwnedAsync(db, root, request, ct).ConfigureAwait(false);
             var state = await db.SourceRootScanStates.SingleAsync(x => x.SourceRootId == root.Id.Value, ct).ConfigureAwait(false);
             var row = await db.SourceScanRequests.SingleAsync(x => x.Id == request.Id.Value, ct).ConfigureAwait(false);
+            var earlyRequest = row.RequestKind == SqlSourceIncrementalState.EarlyReconciliationRequestKind;
+            if (earlyRequest && state.EarlyReconciliationRequestId != row.Id)
+                throw new SourceSnapshotChangedException("SourceEarlyReconciliationSuperseded");
             SourceIncrementalPlan? superseded = null;
             if (row.IncrementalManifestJson is { } manifest)
             {
@@ -69,15 +72,25 @@ public sealed partial class SqlSourceIncrementalCoordinator(
                     state.NamespaceComplete && (state.DeferredEvidenceJson is null or "[]") ? "Journal" : "JournalPartial";
             }
             var now = time.GetUtcNow();
-            var metadataDue = (state.LastReconciliationAtUtc ?? current.LastScanCompletedAtUtc) is not { } completed ||
-                completed.Add(SourcePolicyDefaults.MetadataReconciliationCadence) <= now;
-            var requestedSweep = row.RequestKind is 1 or 5;
+            var weeklyAnchor = SqlSourceIncrementalState.WeeklyAnchor(state, current);
+            var metadataDue = weeklyAnchor is not { } completed || completed.Add(root.ReconciliationCadence) <= now;
+            var requestedSweep = row.RequestKind is 1 or 5 || earlyRequest;
+            if (!fallback && (requestedSweep || metadataDue) &&
+                state.EarlyReconciliationRequestId is null && state.EarlyReconciliationDueAtUtc <= now)
+                state.EarlyReconciliationRequestId = row.Id;
+            var earlyAncestor = row.RequestKind == 1 && !metadataDue && state.AncestorReconciliationDueAtUtc <= now;
+            var preserveWeekly = earlyRequest || earlyAncestor || superseded?.PreserveWeeklyReconciliation == true;
+            if (preserveWeekly) state.WeeklyReconciliationAnchorAtUtc ??= weeklyAnchor;
             var baseline = SqlSourceIncrementalState.RequiresBaseline(state) && (metadataDue || requestedSweep) ||
                 superseded is { IsBaseline: true, DetectionPolicy: SourcePolicyDefaults.DetectionPolicy };
+            // A full walk can settle deferred namespace-only debt at the frozen generation.
             var pending = await db.SourcePendingChanges.Where(x => x.SourceRootId == root.Id.Value &&
                 (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) != 0 &&
                 (x.NotBeforeUtc == null || x.NotBeforeUtc <= now ||
-                    row.RequestKind == 1 && (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) == SourcePendingReasons.NamespaceMetadata))
+                    (requestedSweep || metadataDue) &&
+                    ((x.ReasonFlags & ~SourcePendingReasons.RemovalPending) == SourcePendingReasons.NamespaceMetadata ||
+                        x.RelativePath == "." && x.IsSubtree &&
+                        (x.ReasonFlags & ~(SourcePendingReasons.NamespaceMask | SourcePendingReasons.RemovalPending)) == 0)))
                 .ToArrayAsync(ct).ConfigureAwait(false);
             // Legacy rows carry unknown provenance. Turn them into explicit forced work
             // before freezing the claim, rather than interpreting missing evidence as zero.
@@ -118,6 +131,7 @@ public sealed partial class SqlSourceIncrementalCoordinator(
             {
                 IsReconciliation = reconciliation ||
                     targets.Any(x => x.RelativePath == "." && (x.ReasonFlags & SourcePendingReasons.NamespaceMetadata) != 0),
+                PreserveWeeklyReconciliation = preserveWeekly,
                 LeaseGeneration = request.Lease.Generation, RecoveryGeneration = state.RecoveryGeneration,
                 GitInventoryGeneration = git?.Generation,
                 DetectionPolicy = SourcePolicyDefaults.DetectionPolicy,
@@ -274,12 +288,27 @@ public sealed partial class SqlSourceIncrementalCoordinator(
     {
         var queued = 0;
         var now = time.GetUtcNow();
+        var rootPathKey = SqlSourceChangeJournalStore.PathKey(".");
         await using var lookup = await factory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var unattributedRoots = from scan in lookup.SourceRootScanStates
+            join root in lookup.SourceRootConfigurations on scan.SourceRootId equals root.Id
+            join checkpoint in lookup.SourceVolumeJournalCheckpoints on scan.VolumeIdentity equals checkpoint.VolumeIdentity
+            let anchor = scan.WeeklyReconciliationAnchorAtUtc ?? scan.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc
+            where options.Enabled && root.State == (int)SourceRootState.Enabled &&
+                root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
+                anchor != null && anchor.Value.AddSeconds(root.ReconciliationCadenceSeconds) > now &&
+                scan.Mode == "JournalPartial" && !scan.NamespaceComplete && !scan.RecoveryRequired &&
+                scan.EarlyReconciliationDueAtUtc == null && scan.EarlyReconciliationRequestId == null &&
+                scan.UnresolvedThroughUsn <= scan.CoveredUsn &&
+                options.ApprovedVolumes.Contains(scan.VolumeIdentity) && checkpoint.UnavailableSinceUtc == null
+            select scan.SourceRootId;
         var roots = await lookup.SourcePendingChanges.Where(x => (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) != 0 &&
                 (x.NotBeforeUtc == null || x.NotBeforeUtc <= now))
             .Select(x => x.SourceRootId).Union(lookup.SourceRootScanStates.Where(x => x.AncestorReconciliationDueAtUtc <= now ||
+                x.EarlyReconciliationRequestId == null && x.EarlyReconciliationDueAtUtc <= now && !x.RecoveryRequired &&
+                (x.Mode == "Journal" || x.Mode == "JournalPartial") && options.ApprovedVolumes.Contains(x.VolumeIdentity) ||
                 x.Mode != "Fallback" && (x.RecoveryRequired || x.Mode == "BaselineRequired" || x.Mode == "Baselining"))
-                .Select(x => x.SourceRootId)).ToArrayAsync(ct).ConfigureAwait(false);
+                .Select(x => x.SourceRootId)).Union(unattributedRoots).ToArrayAsync(ct).ConfigureAwait(false);
         foreach (var id in roots.Order())
         {
             var dispatchable = false;
@@ -301,23 +330,46 @@ public sealed partial class SqlSourceIncrementalCoordinator(
                     return;
                 }
                 var state = await db.SourceRootScanStates.SingleOrDefaultAsync(x => x.SourceRootId == id, ct).ConfigureAwait(false);
-                if (state?.AncestorReconciliationDueAtUtc <= now &&
+                var beforeWeekly = SqlSourceIncrementalState.WeeklyAnchor(state, root) is { } completed &&
+                    completed.AddSeconds(root.ReconciliationCadenceSeconds) > now;
+                // Persisted scope or an unattributed horizon can enter the bounded early
+                // path without a repeat watcher or journal signal. The durable request
+                // consumes the opportunity while the namespace remains unresolved.
+                if (beforeWeekly && options.Enabled && state is { Mode: "JournalPartial", NamespaceComplete: false,
+                        RecoveryRequired: false, EarlyReconciliationDueAtUtc: null, EarlyReconciliationRequestId: null } &&
+                    options.ApprovedVolumes.Contains(state.VolumeIdentity, StringComparer.OrdinalIgnoreCase) &&
+                    SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(root, state.PolicyFingerprint) &&
+                    await db.SourceVolumeJournalCheckpoints.AnyAsync(point => point.VolumeIdentity == state.VolumeIdentity &&
+                        point.UnavailableSinceUtc == null, ct).ConfigureAwait(false))
+                {
+                    var unattributed = state.UnresolvedThroughUsn <= state.CoveredUsn;
+                    if ((unattributed || await db.SourcePendingChanges.AnyAsync(x => x.SourceRootId == id && x.PathFingerprint == rootPathKey &&
+                        x.RelativePath == "." && x.IsSubtree && (x.ReasonFlags & SourcePendingReasons.ScopedNamespace) != 0 &&
+                        x.RetryGeneration != x.Generation && (x.NotBeforeUtc == null || x.NotBeforeUtc <= now), ct).ConfigureAwait(false)) &&
+                        await SqlSourceIncrementalState.HasEarlyRequestBudgetAsync(db, root, state, ct).ConfigureAwait(false))
+                    {
+                        SqlSourceIncrementalState.ScheduleEarlyReconciliation(state, root, now);
+                        if (unattributed) state.NamespaceGapReason ??= SqlSourceIncrementalState.UnattributedNamespaceGap;
+                    }
+                }
+
+                if ((state?.AncestorReconciliationDueAtUtc <= now ||
+                     state is { EarlyReconciliationRequestId: null, Mode: "Journal" or "JournalPartial", RecoveryRequired: false } &&
+                     state.EarlyReconciliationDueAtUtc <= now && options.ApprovedVolumes.Contains(state.VolumeIdentity, StringComparer.OrdinalIgnoreCase) &&
+                     SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(root, state.PolicyFingerprint) &&
+                     await SqlSourceIncrementalState.HasEarlyRequestBudgetAsync(db, root, state, ct).ConfigureAwait(false)) &&
                     root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds)
                 {
                     // The recurring scheduler owns both this early sweep and the weekly backstop.
                     dispatchable = true;
                     return;
                 }
-                // Other journal gaps still follow the ordinary whole-root schedule.
-                if ((state?.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc) is { } completed &&
-                    completed.AddSeconds(root.ReconciliationCadenceSeconds) > now &&
+                // Before the recurring deadline, only an exact non-root target can
+                // produce a journal request. Root-only debt waits for a due sweep.
+                if (beforeWeekly &&
                     !await db.SourcePendingChanges.AnyAsync(x => x.SourceRootId == id && x.RelativePath != "." &&
                         (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) != 0 &&
-                        (x.NotBeforeUtc == null || x.NotBeforeUtc <= now), ct).ConfigureAwait(false) &&
-                    (state is not null && SqlSourceIncrementalState.RequiresBaseline(state) ||
-                     await db.SourcePendingChanges.AnyAsync(x => x.SourceRootId == id && x.RelativePath == "." && x.IsSubtree &&
-                         (x.ReasonFlags & ~SourcePendingReasons.RemovalPending) != 0 &&
-                         (x.NotBeforeUtc == null || x.NotBeforeUtc <= now), ct).ConfigureAwait(false)))
+                        (x.NotBeforeUtc == null || x.NotBeforeUtc <= now), ct).ConfigureAwait(false))
                     return;
                 var request = Guid.NewGuid();
                 db.SourceScanRequests.Add(new() { Id = request, SourceRootId = id, RequestedBy = "journal", RequestKind = 3,

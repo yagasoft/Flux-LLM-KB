@@ -45,7 +45,8 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
                 row.HasActiveGpu, row.HasReadyGpu, row.HasUncertainGpu, row.HasWaitingGpu, row.HasPendingDispatch, row.IsDue,
                 Reason = row.Reason == "repository-source-blocked" || row.Reason == "repository-source-deferred" ||
                     row.Reason == "source-content-not-available-locally" || row.Reason == "index-storage-capacity-deferred" ||
-                    row.Reason == "publication-snapshot-conflict" || row.Reason == "embedding-gpu-retry" ? row.Reason : null
+                    row.Reason == "publication-snapshot-conflict" || row.Reason == "embedding-gpu-retry" ||
+                    row.Reason == PipelineActivityClassifier.VisioCleanupUnproven ? row.Reason : null
             })
             .Select(group => new { group.Key, Count = group.Count() })
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
@@ -110,18 +111,40 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
         var journalStates = await (from state in context.SourceRootScanStates.AsNoTracking()
                 join checkpoint in context.SourceVolumeJournalCheckpoints.AsNoTracking() on state.VolumeIdentity equals checkpoint.VolumeIdentity into checkpoints
                 from checkpoint in checkpoints.DefaultIfEmpty()
-                select new { state.SourceRootId, state.VolumeIdentity, state.Mode, state.RecoveryRequired, state.LastReconciliationAtUtc,
-                    state.AncestorReconciliationDueAtUtc,
+                select new { state.SourceRootId, state.VolumeIdentity, state.Mode, state.RecoveryRequired, state.PolicyFingerprint,
+                    state.NamespaceComplete, state.LastNamespaceCoverageAtUtc, state.NamespaceGapReason, state.UnresolvedThroughUsn,
+                    state.WeeklyReconciliationAnchorAtUtc, state.LastReconciliationAtUtc, state.AncestorReconciliationDueAtUtc,
+                    EarlyDueAtUtc = state.EarlyReconciliationRequestId == null && !state.RecoveryRequired &&
+                        (state.Mode == "Journal" || state.Mode == "JournalPartial") &&
+                        (state.AncestorReconciliationDueAtUtc == null || state.EarlyReconciliationDueAtUtc < state.AncestorReconciliationDueAtUtc)
+                        ? state.EarlyReconciliationDueAtUtc : null,
                     HasCheckpoint = checkpoint != null, UnavailableSinceUtc = checkpoint == null ? null : checkpoint.UnavailableSinceUtc,
-                    Reason = checkpoint == null || checkpoint.LastFailureCode == null ? state.Reason : checkpoint.LastFailureCode,
+                    Reason = checkpoint != null && checkpoint.LastFailureCode != null ? checkpoint.LastFailureCode
+                        : checkpoint != null && checkpoint.UnavailableSinceUtc == null && state.Reason == "journal-unavailable"
+                            ? null : state.Reason,
                     NextRetryAtUtc = checkpoint == null ? null : checkpoint.DueAtUtc })
             .ToDictionaryAsync(x => x.SourceRootId, cancellationToken).ConfigureAwait(false);
+        var earlyRootIds = journalOptions is { Enabled: true }
+            ? roots.Where(root => root.State == (int)SourceRootState.Enabled &&
+                root.ReconciliationCadenceSeconds == SourcePolicyDefaults.MetadataReconciliationSeconds &&
+                journalStates.TryGetValue(root.Id, out var scan) && scan.EarlyDueAtUtc is not null &&
+                journalOptions.ApprovedVolumes.Contains(scan.VolumeIdentity, StringComparer.OrdinalIgnoreCase))
+                .Select(root => root.Id).ToArray()
+            : [];
+        HashSet<Guid> eligibleEarlyRoots = earlyRootIds.Length == 0 ? [] :
+            (await context.SourceRootConfigurations.AsNoTracking().Where(root => earlyRootIds.Contains(root.Id))
+                .ToArrayAsync(cancellationToken).ConfigureAwait(false))
+            .Where(root => SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(root, journalStates[root.Id].PolicyFingerprint))
+            .Select(root => root.Id).ToHashSet();
         var sources = roots.Select(root =>
         {
             var counts = sourceStates.GetValueOrDefault(root.Id) ?? SourceRootProjectionReader.SourceStateSummary.Empty;
             var journal = journalStates.GetValueOrDefault(root.Id);
             var approved = journalOptions is null || journal is not null &&
                 (string.IsNullOrEmpty(journal.VolumeIdentity) || journalOptions.ApprovedVolumes.Contains(journal.VolumeIdentity, StringComparer.OrdinalIgnoreCase));
+            var weekly = (journal?.WeeklyReconciliationAnchorAtUtc ?? journal?.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc)
+                ?.AddSeconds(root.ReconciliationCadenceSeconds);
+            var early = eligibleEarlyRoots.Contains(root.Id) ? journal?.EarlyDueAtUtc : null;
             return new SourcePipelineProgress(root.Id, root.Name, root.Path, ((SourceRootState)root.State).ToString(),
                 counts.Known, counts.Indexed, counts.Pending, counts.Deferred, counts.Blocked, counts.Error,
                 counts.MetadataOnly, counts.WithoutText, root.LastScanCompletedAtUtc,
@@ -140,9 +163,16 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
                     approved && (journal.RecoveryRequired || journal.Mode is "BaselineRequired" or "Baselining"),
                     approved ? journal.Reason : "journal-volume-not-approved",
                     approved ? journal.UnavailableSinceUtc : null, approved ? journal.NextRetryAtUtc : null,
-                    NextReconciliation(journal.AncestorReconciliationDueAtUtc,
-                        (journal.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc)?.AddSeconds(root.ReconciliationCadenceSeconds)),
+                    NextReconciliation(early, NextReconciliation(journal.AncestorReconciliationDueAtUtc, weekly)),
                     root.ReconciliationCadenceSeconds)
+                {
+                    NamespaceComplete = journal.NamespaceComplete,
+                    LastNamespaceCoverageAtUtc = journal.LastNamespaceCoverageAtUtc,
+                    NamespaceGapReason = journal.NamespaceGapReason,
+                    HasUnattributedJournalChanges = journal.UnresolvedThroughUsn != null,
+                    EarlyReconciliationDueAtUtc = early,
+                    NextWeeklyReconciliationAtUtc = weekly
+                }
             };
         }).ToArray();
         var jobQuery = SqlPipelineActivityQuery.Jobs(context, now, admission, branches, gpuEvidence);
@@ -150,8 +180,10 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
             sources.ToDictionary(s => s.Id, s => s.Lifecycle), now, gpuEvidence, cancellationToken).ConfigureAwait(false);
         // The aggregate and details share the same committed image. Avoid repeating the
         // ownership queries when that image already confirms there are no running rows.
-        var runningJobs = jobRows.Any(g => g.Key.HasActiveGpu || g.Key.PublicState == (int)PublicJobState.WorkerProcessing && g.Key.HasWorkerLease)
-            ? await jobQuery.Where(j => j.HasActiveGpu || j.PublicState == (int)PublicJobState.WorkerProcessing && j.HasWorkerLease)
+        var runningJobs = jobRows.Any(g => g.Key.HasActiveGpu || g.Key.PublicState == (int)PublicJobState.WorkerProcessing &&
+            g.Key.HasWorkerLease && g.Key.Reason != PipelineActivityClassifier.VisioCleanupUnproven)
+            ? await jobQuery.Where(j => j.HasActiveGpu || j.PublicState == (int)PublicJobState.WorkerProcessing &&
+                j.HasWorkerLease && (j.Reason == null || j.Reason != PipelineActivityClassifier.VisioCleanupUnproven))
                 .OrderBy(j => j.Id).Take(25).ToArrayAsync(cancellationToken).ConfigureAwait(false) : [];
         var interactive = gpuRows.Any(g => g.Key.IsInteractive && g.Key.State == "Active")
             ? await SqlPipelineActivityQuery.GpuTasks(context, now, admission, branches, gpuEvidence)
@@ -280,6 +312,8 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
             {
                 // Apply the Attention branches of PipelineActivityClassifier before counting and paging.
                 query = query.Where(row => !row.HasActiveGpu &&
+                    (row.PublicState == (int)PublicJobState.WorkerProcessing &&
+                     row.Reason == PipelineActivityClassifier.VisioCleanupUnproven ||
                     !(row.PublicState == (int)PublicJobState.WorkerProcessing && row.HasWorkerLease) &&
                     (row.RemovalCleanupBlocker != 0 || !row.IsHistorical &&
                     (row.PublicState == (int)PublicJobState.Failed ||
@@ -289,12 +323,14 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
                      (row.PublicState == (int)PublicJobState.WorkerProcessing ||
                       !row.HasWaitingGpu &&
                       ((row.PublicState == (int)PublicJobState.GpuQueued || row.PublicState == (int)PublicJobState.GpuProcessing) && !row.HasReadyGpu ||
-                       row.PublicState == (int)PublicJobState.WorkerQueued && row.IsDue && !row.HasPendingDispatch)))));
+                       row.PublicState == (int)PublicJobState.WorkerQueued && row.IsDue && !row.HasPendingDispatch))))));
             }
             var byReason = query.Select(row => new
             {
                 Row = row,
-                Reason = row.RemovalCleanupBlocker == 1 ? "worker-cleanup-unconfirmed-after-removal" :
+                Reason = !row.HasActiveGpu && row.PublicState == (int)PublicJobState.WorkerProcessing &&
+                    row.Reason == PipelineActivityClassifier.VisioCleanupUnproven ? PipelineActivityClassifier.VisioCleanupUnproven :
+                    row.RemovalCleanupBlocker == 1 ? "worker-cleanup-unconfirmed-after-removal" :
                     row.RemovalCleanupBlocker == 2 ? "gpu-cleanup-unconfirmed-after-removal" :
                     row.HasActiveGpu || row.PublicState == (int)PublicJobState.WorkerProcessing && row.HasWorkerLease ? "execution-confirmed" :
                     row.IsHistorical ? row.Reason ?? "previous-source-revision" :
@@ -319,6 +355,8 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
             items = rows.Select(row => new PipelineAttentionItem(row.Id, row.SourceRootId, row.PipelineRecordId,
                 SourceName(row.SourceRootId, names), "Pipeline job", ((PublicJobState)row.PublicState).ToString(),
                 row.RemovalCleanupBlocker != 0 ? "Removed source" : row.IsHistorical ? "Historical" : "Current",
+                row.PublicState == (int)PublicJobState.WorkerProcessing &&
+                    row.Reason == PipelineActivityClassifier.VisioCleanupUnproven ? PipelineActivityClassifier.VisioCleanupMessage :
                 (row.RemovalCleanupBlocker != 0 ? null : row.Reason) ?? PipelineActivityClassifier.Classify(
                     new((PublicJobState)row.PublicState, row.IsHistorical, row.SourceAdmitted, row.HasWorkerLease,
                         row.HasActiveGpu, row.HasReadyGpu, row.HasUncertainGpu, row.IsDue, row.Reason,
@@ -344,14 +382,18 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
             page = Math.Clamp(page, 0, Math.Max(0, (total - 1) / pageSize));
             var rows = await query.OrderBy(row => row.Id).Skip(page * pageSize).Take(pageSize).ToArrayAsync(cancellationToken).ConfigureAwait(false);
             var released = JsonSerializer.Deserialize<HashSet<Guid>>(gpuEvidence.ReleasedOutcomesJson) ?? [];
+            var settledOcr = JsonSerializer.Deserialize<HashSet<Guid>>(gpuEvidence.SettledOcrJson) ?? [];
             items = rows.Select(row => new PipelineAttentionItem(row.Id, row.SourceRootId, row.PipelineRecordId,
                 row.IsInteractive ? "Interactive search" : SourceName(row.SourceRootId, names), "GPU task", row.State,
                 row.State == "Historical unresolved" ? "Historical" : "Outcome or ownership unresolved",
-                "Prior result and native cleanup require separate evidence before recovery.", row.CreatedAtUtc)
+                row.IsInteractive && released.Contains(row.Id) ? "Search result unavailable. GPU released."
+                    : settledOcr.Contains(row.Id) ? "The previous OCR attempt ended without a result. GPU release is recorded."
+                    : "Prior result and native cleanup require separate evidence before recovery.", row.CreatedAtUtc)
             {
                 ResultStatus = row.ExecutionState == (int)GpuMiniTaskExecutionState.OutcomeUncertain
                     ? "Result could not be verified" : "No verified result shown in this sample",
-                CapacityStatus = released.Contains(row.Id) ? "Scheduler release recorded" : "Release evidence unavailable in this sample"
+                CapacityStatus = released.Contains(row.Id) || settledOcr.Contains(row.Id)
+                    ? "Scheduler release recorded" : "Release evidence unavailable in this sample"
             }).ToArray();
         }
         var after = snapshot ? before
@@ -382,6 +424,7 @@ internal sealed class SqlPipelineActivityReader(IDeploymentValidationHold? hold,
         "worker-cleanup-unconfirmed-after-removal" => "Worker cleanup unconfirmed after source removal",
         "gpu-cleanup-unconfirmed-after-removal" => "GPU cleanup unconfirmed after source removal",
         "worker-claim-unconfirmed" => "Worker claim could not be verified",
+        PipelineActivityClassifier.VisioCleanupUnproven => "Visio cleanup awaiting verification",
         "gpu-claim-unconfirmed" or "Ownership unconfirmed" => "GPU claim could not be verified",
         "gpu-outcome-unverified" or "Outcome uncertain" => "GPU result could not be verified",
         "dispatch-unconfirmed" => "Queue handoff could not be verified",

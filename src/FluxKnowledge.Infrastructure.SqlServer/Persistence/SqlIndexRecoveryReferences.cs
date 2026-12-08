@@ -54,6 +54,9 @@ public sealed partial class SqlIndexRecoveryReferences(IDbContextFactory<FluxKno
     public ValueTask<RecoveryIndexAudit> AuditAsync(string recoveryRoot,string indexRoot,CancellationToken token)=>
         AuditCoreAsync(recoveryRoot,indexRoot,token,null);
 
+    internal ValueTask<RecoveryIndexAudit> AuditBoundAsync(string recoveryRoot, string indexRoot, Guid databaseIncarnation,
+        CancellationToken token) => AuditCoreAsync(recoveryRoot, indexRoot, token, null, expectedDatabase: databaseIncarnation);
+
     public async ValueTask<RecoveryIndexAudit> AuditLegacyStagingAsync(LegacyStagingRecoveryProof proof,CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(proof);
@@ -65,10 +68,16 @@ public sealed partial class SqlIndexRecoveryReferences(IDbContextFactory<FluxKno
         AuditCoreAsync(plan.RecoveryRoot, plan.IndexRoot, token, null, plan);
 
     private async ValueTask<RecoveryIndexAudit> AuditCoreAsync(string recoveryRoot,string indexRoot,CancellationToken token,
-        LegacyStagingRecoveryProof? legacy, RecoveryArchiveRetirementPlan? retirement = null)
+        LegacyStagingRecoveryProof? legacy, RecoveryArchiveRetirementPlan? retirement = null, Guid? expectedDatabase = null)
     {
         var root = Canonical(recoveryRoot);
         await using var connection = await OpenSessionAsync("Exclusive", token,legacy);
+        if (expectedDatabase is { } expected)
+        {
+            await using var binding = Context(connection);
+            if (await DatabaseIdentityAsync(binding, token) != expected)
+                throw new InvalidOperationException("index-recovery-database-incarnation-changed");
+        }
         var consumerObservation = System.Diagnostics.Stopwatch.StartNew();
         async ValueTask RecheckRetirementSessionAsync()
         {
@@ -146,6 +155,8 @@ public sealed partial class SqlIndexRecoveryReferences(IDbContextFactory<FluxKno
             var audit = await db.IndexRecoveryAudit.SingleAsync(value => value.Id == 1, token);
             audit.IsValid = true; audit.ClassifierVersion = legacy is null?RecoveryIndexReferenceAudit.ClassifierVersion:LegacyStagingRecoveryProof.ClassifierVersion;
             audit.DatabaseIncarnation = await DatabaseIdentityAsync(db, token);
+            if (expectedDatabase is { } expectedIncarnation && audit.DatabaseIncarnation != expectedIncarnation)
+                throw new InvalidOperationException("index-recovery-database-incarnation-changed");
             audit.RecoveryRoot = root; audit.IndexRoot = Canonical(indexRoot); audit.RootFingerprint = captured.RootFingerprint;
             audit.InventoryChecksum = captured.InventoryChecksum; audit.SealedAtUtc = clock.GetUtcNow(); audit.FailurePath = null;
             await db.IndexRecoveryPins.ExecuteDeleteAsync(token);

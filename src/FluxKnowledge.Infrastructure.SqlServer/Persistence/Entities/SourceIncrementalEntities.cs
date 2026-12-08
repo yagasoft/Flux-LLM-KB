@@ -34,6 +34,12 @@ public sealed class SourceRootScanStateEntity
     public long Generation { get; set; }
     public long? UnresolvedThroughUsn { get; set; }
     public DateTimeOffset? LastReconciliationAtUtc { get; set; }
+    public DateTimeOffset? WeeklyReconciliationAnchorAtUtc { get; set; }
+    public DateTimeOffset? LastNamespaceCoverageAtUtc { get; set; }
+    public long? LastNamespaceCoverageGeneration { get; set; }
+    public string? NamespaceGapReason { get; set; }
+    public DateTimeOffset? EarlyReconciliationDueAtUtc { get; set; }
+    public Guid? EarlyReconciliationRequestId { get; set; }
     public DateTimeOffset? AncestorReconciliationDueAtUtc { get; set; }
     public DateTimeOffset? LastBaselineAtUtc { get; set; }
     public DateTimeOffset? LastVerifiedAtUtc { get; set; }

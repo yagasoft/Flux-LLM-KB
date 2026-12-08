@@ -100,7 +100,7 @@ public sealed partial class SqlSegmentedIndexStore
         var result = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             RootRefreshProof? rootProof;
-            try { rootProof = await ReadRootRefreshProofAsync(id, cancellationToken); }
+            try { rootProof = await ReadRootRefreshProofAsync(contexts, id, cancellationToken); }
             catch (PublicationSnapshotConflictException) { return (Activated: false, Cleanup: false); }
             await using var context = await contexts.CreateDbContextAsync(cancellationToken);
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
@@ -143,7 +143,8 @@ public sealed partial class SqlSegmentedIndexStore
             RequireRootProof(candidate, rootProof);
             if (!await RootMembershipMatchesAsync(context, candidate, 0, cancellationToken)) throw InvalidRootProof();
         }
-        else if (await HashCurrentAsync(context, candidate, cancellationToken) != (candidate.BeforeCount, candidate.BeforeChecksum))
+        else if (IsRootRefresh(candidate) ||
+            await HashCurrentAsync(context, candidate, cancellationToken) != (candidate.BeforeCount, candidate.BeforeChecksum))
             throw InvalidRootProof();
         return candidate;
     }
@@ -283,10 +284,10 @@ public sealed partial class SqlSegmentedIndexStore
         }
         else
         {
+            if (IsRootRefresh(candidate)) throw InvalidRootProof();
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long count = 0;
-            var eligible = IsRootRefresh(candidate) ? QueryRootEligibleWindow(context, candidate.AffectedScopesJson, 0, long.MaxValue)
-                : QueryEligible(context, candidate.AffectedScopesJson, 0, paged: false);
+            var eligible = QueryEligible(context, candidate.AffectedScopesJson, 0, paged: false);
             await foreach (var page in ReadMemberPagesAsync(context, eligible, cancellationToken))
             { AppendHash(hash, page); count += page.Length; }
             var digest = Convert.ToHexStringLower(hash.GetHashAndReset());
@@ -370,8 +371,7 @@ public sealed partial class SqlSegmentedIndexStore
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long count = 0;
-        var current = IsRootRefresh(candidate) ? QueryRootCurrentWindow(context, candidate, 0, long.MaxValue)
-            : QueryCurrent(context, candidate, 0, paged: false);
+        var current = QueryCurrent(context, candidate, 0, paged: false);
         await foreach (var page in ReadMemberPagesAsync(context, current, cancellationToken))
         { AppendHash(hash, page); count += page.Length; }
         return (count, Convert.ToHexStringLower(hash.GetHashAndReset()));

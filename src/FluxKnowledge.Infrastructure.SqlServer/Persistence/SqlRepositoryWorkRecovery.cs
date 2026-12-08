@@ -138,7 +138,7 @@ internal static class SqlRepositoryWorkRecovery
         var root = await context.SourceRootConfigurations.SingleAsync(value => value.Id == source.SourceRootId, ct);
         if (root.CrawlMode != (int)SourceDiscoveryMode.GitTracked && record.RepositoryRecoveryBindingJson is null)
             return await SqlExplicitGpuRecovery.IsMarkedAsync(context, record.Id, null, ct) &&
-                !await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, source.Id, ct)
+                !await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, source.Id, ct, record.Id)
                 ? new("embedding-recovery-source-awaiting-current-input") : null;
         var reusableCompleted = completedPublication && record.CompletionCriteriaMet && record.CurrentStage == (int)PipelineStage.Publish &&
             job.Stage == (int)PipelineStage.Publish && job.PublicState == (int)PublicJobState.Completed;
@@ -284,7 +284,7 @@ internal static class SqlRepositoryWorkRecovery
             }
             var source = await (from record in context.PipelineRecords join revision in context.SourceRevisions on record.SourceRevisionId equals revision.Id
                 where record.Id == job.PipelineRecordId select revision).SingleAsync(ct);
-            if (explicitRecovery && !await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, source.Id, ct))
+            if (explicitRecovery && !await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, source.Id, ct, job.PipelineRecordId))
                 return new("embedding-recovery-source-awaiting-current-input");
             var needsGpuProof = RequiresRecovery(source) || explicitRecovery;
             var hasMissingGpuResult = needsGpuProof && await context.EmbeddingGpuRequests
@@ -448,7 +448,7 @@ internal static class SqlRepositoryWorkRecovery
         {
             var markedSource = await context.PipelineRecords.Where(x => x.Id == job.PipelineRecordId && x.Revision == job.SourceRevision &&
                 x.CurrentStage == job.Stage && !x.IsDeleted && !x.CompletionCriteriaMet).Select(x => x.SourceRevisionId).SingleOrDefaultAsync(ct);
-            return markedSource is { } marked && await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, marked, ct);
+            return markedSource is { } marked && await SqlExplicitGpuRecovery.HasCurrentInputAsync(context, marked, ct, job.PipelineRecordId);
         }
         var sourceId = await context.PipelineRecords.Where(x => x.Id == job.PipelineRecordId && x.Revision == job.SourceRevision &&
             x.CurrentStage == (int)PipelineStage.Embed && !x.IsDeleted && !x.CompletionCriteriaMet && x.RepositoryRecoveryBindingJson != null)

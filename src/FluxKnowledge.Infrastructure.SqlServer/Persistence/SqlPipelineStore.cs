@@ -397,13 +397,26 @@ public sealed class SqlPipelineStore(
             select artifact.PipelineRecordId).Distinct().ToArrayAsync(cancellationToken);
         if (origins.Length > 1) throw new InvalidOperationException("A publication draft spans multiple pipeline records.");
         if (origins.Length == 1) return origins[0];
+        return await EmptyDraftOrigins(context, draftGenerationId).SingleOrDefaultAsync(cancellationToken);
+    }
+
+    internal static IQueryable<Guid?> EmptyDraftOrigins(FluxKnowledgeDbContext context, Guid draftGenerationId)
+        => EmptyDraftOrigins(context, context.IndexGenerations.Where(draft => draft.Id == draftGenerationId))
+            .Select(origin => (Guid?)origin.RecordId);
+
+    internal sealed record EmptyDraftOrigin(Guid DraftId, Guid RecordId);
+
+    internal static IQueryable<EmptyDraftOrigin> EmptyDraftOrigins(FluxKnowledgeDbContext context,
+        IQueryable<IndexGenerationEntity> drafts)
+    {
         // An empty draft still belongs to a real source. Prove its completed Embed delivery rather than treating it as a general rebuild.
-        var reference = draftGenerationId.ToString("D");
-        return await (from draft in context.IndexGenerations
+        return (from draft in drafts
             from delivery in context.OutboxMessages join artifact in context.Artifacts on delivery.CompletedArtifactId equals artifact.Id
             join job in context.Jobs on delivery.JobId equals job.Id join record in context.PipelineRecords on artifact.PipelineRecordId equals record.Id
-            where draft.Id == draftGenerationId && draft.VectorCount == 0 && draft.IndexPath == string.Empty && draft.ValidatedAtUtc == null &&
-                artifact.Stage == (int)PipelineStage.Embed && artifact.ContentType == EmbedDraftDefaults.ArtifactContentType && artifact.SearchText == reference &&
+            where draft.VectorCount == 0 && draft.IndexPath == string.Empty && draft.ValidatedAtUtc == null &&
+                record.CheckpointSupersededAtUtc == null &&
+                artifact.Stage == (int)PipelineStage.Embed && artifact.ContentType == EmbedDraftDefaults.ArtifactContentType &&
+                artifact.SearchText == draft.Id.ToString().ToLower() &&
                 artifact.ContentHash == EmbedDraftDefaults.EmptyArtifactContentHash && artifact.SourceRevision == record.Revision &&
                 delivery.Stage == (int)PipelineStage.Embed && delivery.Operation == PipelineOperations.Embed && delivery.DispatchedAtUtc != null &&
                 delivery.PipelineRecordId == record.Id && delivery.SourceRevision == record.Revision &&
@@ -412,7 +425,7 @@ public sealed class SqlPipelineStore(
                 (draft.EmbeddingJobId == null || draft.EmbeddingJobId == job.Id) &&
                 !context.TextChunks.Any(chunk => context.Artifacts.Any(canonical => canonical.Id == chunk.ArtifactId &&
                     canonical.PipelineRecordId == record.Id && canonical.SourceRevision == record.Revision && canonical.Stage == (int)PipelineStage.CanonicalIndex))
-            select (Guid?)record.Id).Distinct().SingleOrDefaultAsync(cancellationToken);
+            select new EmptyDraftOrigin(draft.Id, record.Id)).Distinct();
     }
 
     private static async Task<IndexGenerationBaseSnapshot?> ReadPublicationBaseAsync(FluxKnowledgeDbContext context,

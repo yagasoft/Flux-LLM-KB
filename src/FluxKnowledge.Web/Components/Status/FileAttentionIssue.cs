@@ -47,6 +47,7 @@ internal static class FileAttentionIssue
     internal static string Label(string reason) => reason switch
     {
         "source-revision-binding-unconfirmed" => "File revision needs verification",
+        "document-ocr-withdrawn-without-result" => "Previous OCR ended without a result after source removal",
         "pdf-document-container-invalid" => "PDF could not be read",
         "image-document-container-invalid" => "Image could not be decoded",
         "office-document-container-invalid" => "Office package could not be validated",

@@ -87,6 +87,15 @@ public sealed class SqlJobClaimStore(
             cancellationToken);
     }
 
+    internal ValueTask<ClaimedJob?> ClaimScheduledVisioAsync(VisioScheduledWork work,
+        ClaimedDispatchMessage dispatchMessage, string leaseOwner, DateTimeOffset nowUtc, TimeSpan leaseDuration,
+        CancellationToken cancellationToken)
+    {
+        ValidateLease(leaseOwner, leaseDuration);
+        return ClaimAsync(leaseOwner, nowUtc, nowUtc.Add(leaseDuration), PublicJobState.WorkerQueued,
+            PublicJobState.WorkerProcessing, dispatchMessage, cancellationToken, work);
+    }
+
     private async ValueTask<ClaimedJob?> ClaimAsync(
         string leaseOwner,
         DateTimeOffset nowUtc,
@@ -94,10 +103,10 @@ public sealed class SqlJobClaimStore(
         PublicJobState queuedState,
         PublicJobState processingState,
         ClaimedDispatchMessage? dispatchMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, VisioScheduledWork? scheduled = null)
     {
         var admission = deploymentValidationHold?.ReadAdmissionState() ?? new(false, null);
-        if (admission is { IsHeld: true, PermittedCorpusRebuildOperationId: null }) return null;
+        if (admission.IsHeld && (scheduled is not null || admission.PermittedCorpusRebuildOperationId is null)) return null;
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseOwner);
         if (leaseExpiresAtUtc <= nowUtc)
         {
@@ -130,6 +139,15 @@ public sealed class SqlJobClaimStore(
                       AND [dispatch].[LeaseExpiresAtUtc] > @nowUtc
                 )
               """;
+        if (scheduled is not null)
+        {
+            dispatchPredicate += Environment.NewLine + $$"""
+                AND [Jobs].[Id] = @selectedJob AND [Jobs].[LeaseGeneration] = @selectedJobGeneration
+                AND @dispatchId = @selectedDispatch AND @dispatchGeneration = @selectedDispatchGeneration
+                AND @dispatchLeaseGeneration = @selectedDispatchLeaseGeneration + 1
+                {{VisioScheduledClaimFence.Predicate("[Jobs].[PipelineRecordId]")}}
+                """;
+        }
         var sql =
             $$"""
              DECLARE @claimed TABLE
@@ -151,6 +169,7 @@ public sealed class SqlJobClaimStore(
                  FROM [Jobs] WITH (UPDLOCK, READPAST, READCOMMITTEDLOCK)
                  WHERE [DueAtUtc] <= @nowUtc
                    AND ([Reason] IS NULL OR [Reason] NOT IN ('repository-source-deferred','repository-source-blocked'))
+                   AND {{VisioScheduledClaimFence.HasNativeCleanupProof("[Jobs]")}}
                    AND {{SqlCorpusRebuildEligibility.Admission("[Jobs].[Id]")}}
                    AND {{SqlCorpusRebuildEligibility.DeploymentAdmission("[Jobs].[Id]")}}
                    AND
@@ -221,6 +240,7 @@ public sealed class SqlJobClaimStore(
                 AND [activity].[ResultingPipelineRecordRevision] = [claimed].[SourceRevision]
              WHERE [claimed].[Operation] IN (@extractOperation, @documentExtractOperation, @visioOperation)
                AND [claimed].[Stage] = @extractStage
+               {{(scheduled is null ? string.Empty : "AND [activity].[Id] = @selectedActivity AND [activity].[RowVersion] = @selectedActivityGeneration")}}
                AND
                (
                    ([activity].[ExecutionClass] = @sourceInProcess AND
@@ -294,6 +314,7 @@ public sealed class SqlJobClaimStore(
             AddParameter(command, "@stage", SqlDbType.Int, (int)dispatchMessage.Stage);
             AddParameter(command, "@operation", SqlDbType.NVarChar, dispatchMessage.Operation, 128);
         }
+        if (scheduled is not null) VisioScheduledClaimFence.AddParameters(command, scheduled);
 
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
         command.Transaction = transaction;
@@ -318,6 +339,7 @@ public sealed class SqlJobClaimStore(
             reader.GetFieldValue<DateTimeOffset>(9),
             reader.GetInt64(10));
         await reader.DisposeAsync().ConfigureAwait(false);
+        if (scheduled is not null && deploymentValidationHold?.IsHeld == true) return null;
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return claimed;
     }

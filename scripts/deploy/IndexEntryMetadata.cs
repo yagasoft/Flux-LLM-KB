@@ -11,6 +11,15 @@ namespace FluxKnowledge.Deployment
     {
         public static int[] Read(Stream stream, string expectedAssembly)
         {
+            var formats = ReadDeclaration(stream, expectedAssembly, "FluxKnowledge.IndexFormats", "1", "1,2");
+            return formats == null ? Array.Empty<int>() : formats == "1" ? new[] { 1 } : new[] { 1, 2 };
+        }
+
+        public static bool SupportsRecoveryAudit(Stream stream) =>
+            ReadDeclaration(stream, "FluxKnowledge.Web", "FluxKnowledge.RecoveryReferenceAudit", "1") != null;
+
+        private static string? ReadDeclaration(Stream stream, string expectedAssembly, string declaration, params string[] accepted)
+        {
             if (stream.Length < 1 || stream.Length > 64L * 1024 * 1024)
                 throw new InvalidOperationException("index-entry-metadata-size-invalid");
             using (var pe = new PEReader(stream, PEStreamOptions.LeaveOpen))
@@ -19,7 +28,7 @@ namespace FluxKnowledge.Deployment
                 var assembly = reader.GetAssemblyDefinition();
                 if (reader.GetString(assembly.Name) != expectedAssembly)
                     throw new InvalidOperationException("index-entry-assembly-identity-invalid");
-                string? formats = null;
+                string? declared = null;
                 foreach (var handle in assembly.GetCustomAttributes())
                 {
                     var attribute = reader.GetCustomAttribute(handle);
@@ -33,13 +42,13 @@ namespace FluxKnowledge.Deployment
                     if (value.ReadUInt16() != 1) throw new InvalidOperationException("index-entry-metadata-invalid");
                     var key = value.ReadSerializedString();
                     var data = value.ReadSerializedString();
-                    if (key != "FluxKnowledge.IndexFormats") continue;
-                    if (formats != null || value.ReadUInt16() != 0 || value.RemainingBytes != 0 ||
-                        data != "1" && data != "1,2")
+                    if (key != declaration) continue;
+                    if (declared != null || value.ReadUInt16() != 0 || value.RemainingBytes != 0 ||
+                        Array.IndexOf(accepted, data) < 0)
                         throw new InvalidOperationException("index-entry-format-declaration-invalid");
-                    formats = data;
+                    declared = data;
                 }
-                return formats == null ? Array.Empty<int>() : formats == "1" ? new[] { 1 } : new[] { 1, 2 };
+                return declared;
             }
         }
     }

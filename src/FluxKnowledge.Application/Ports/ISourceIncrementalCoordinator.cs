@@ -33,6 +33,7 @@ public sealed record SourceIncrementalPlan(Guid ManifestId, long BaselineEpoch, 
     public bool ForceFullContent { get; init; }
     public Guid? SupersedesManifestId { get; init; }
     public bool IsReconciliation { get; init; }
+    public bool PreserveWeeklyReconciliation { get; init; }
     public int MetadataEntriesPerSecond { get; init; }
     [JsonIgnore]
     public IReadOnlySet<Guid> OwnersRequiringRecoveryCapture { get; init; } = new HashSet<Guid>();

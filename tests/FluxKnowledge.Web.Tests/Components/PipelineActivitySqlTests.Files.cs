@@ -42,6 +42,16 @@ public sealed partial class PipelineActivitySqlTests
             stable2.StableSourceIdentity = stable1.StableSourceIdentity;
             stable2.Revision = 2;
             setup.SourceRevisions.AddRange(conflict, conflict2, stable1, stable2);
+            var policyRefusal = Activity(conflict2.Id, SourceActivityState.DeferredPolicy, null);
+            policyRefusal.Reason = "File bytes are not valid UTF-8.";
+            setup.SourceActivities.Add(policyRefusal);
+            setup.SourceRootScanStates.Add(new() { SourceRootId = root, Mode = "Journal", BaselineEpoch = 1 });
+            setup.SourceInventoryEntries.Add(new()
+            {
+                Id = Guid.NewGuid(), SourceRootId = root, SourceRevisionId = conflict2.Id,
+                RelativePath = "conflict.txt", PathFingerprint = new string('a', 64),
+                BaselineEpoch = 1, LastVerifiedAtUtc = now
+            });
             var withdrawnArchive = Revision(Guid.NewGuid(), root, "withdrawn.zip", now, true);
             var withdrawnMember = Revision(Guid.NewGuid(), root, "withdrawn-member.txt", now, false);
             withdrawnMember.OriginKind = 1; withdrawnMember.ParentSourceRevisionId = withdrawnArchive.Id;
@@ -69,6 +79,9 @@ public sealed partial class PipelineActivitySqlTests
         var unconfirmed = await reader.ReadPipelineFilesAsync(new("Unconfirmed"), root, 0, default);
         Assert.Equal(3, unconfirmed.TotalCount);
         Assert.All(unconfirmed.Items, f => Assert.Equal("Stage unconfirmed", f.Stage));
+        var refused = Assert.Single(unconfirmed.Items, f => f.FullPath.EndsWith("conflict.txt", StringComparison.Ordinal));
+        Assert.Equal("File bytes are not valid UTF-8.", refused.Reason);
+        Assert.Contains("More than one revision", refused.RevisionDetails);
         var other = await reader.ReadPipelineFilesAsync(new(), otherRoot, 0, default);
         Assert.Equal(1, other.TotalCount);
     }

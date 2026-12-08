@@ -56,6 +56,14 @@ public sealed record SourceIncrementalStatus(string Mode, string? Reason, long B
     public string? JournalFailureCode { get; init; }
     public long? UnresolvedThroughUsn { get; init; }
     public int NamespaceObligations { get; init; }
+    public long NamespaceGeneration { get; init; }
+    public long? LastNamespaceCoverageGeneration { get; init; }
+    public DateTimeOffset? LastNamespaceCoverageAtUtc { get; init; }
+    public bool HasCurrentFallbackMetadataCoverage { get; init; }
+    public string? NamespaceGapReason { get; init; }
+    public DateTimeOffset? EarlyReconciliationDueAtUtc { get; init; }
+    public DateTimeOffset? NextWeeklyReconciliationAtUtc { get; init; }
+    public int FileAccessIssueCount { get; init; }
 }
 
 public interface ISourceVerificationStore

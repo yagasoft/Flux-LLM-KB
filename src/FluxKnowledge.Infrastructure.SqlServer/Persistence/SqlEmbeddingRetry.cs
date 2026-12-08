@@ -339,7 +339,7 @@ internal sealed partial record SqlEmbeddingRetry(JobEntity Job, OutboxMessageEnt
     }
 
     internal static async Task ValidateUnstartedHandoffAsync(FluxKnowledgeDbContext context, JobEntity job, IndexGenerationEntity draft,
-        EmbeddingGpuRuntime runtime, EmbeddingGpuRequestEntity request, CancellationToken ct)
+        EmbeddingGpuRuntime runtime, EmbeddingGpuRequestEntity request, CancellationToken ct, Guid? retiredUnadmittedTaskId = null)
     {
         if (request.ParentJobId != job.Id || request.PipelineRecordId != job.PipelineRecordId || request.SourceRevision != job.SourceRevision ||
             request.GenerationId != draft.Id || request.CorpusEpoch != draft.CorpusEpoch || request.ModelFingerprint != runtime.Profile.ModelFingerprint ||
@@ -347,7 +347,9 @@ internal sealed partial record SqlEmbeddingRetry(JobEntity Job, OutboxMessageEnt
             request.CleanupConfirmedAtUtc != null || request.ExecutorInstanceId != null || request.ClaimOperationId != null || request.DispatchId != null ||
             request.OwnerProcessId != null || request.OwnerStartedAtUtc != null || request.OwnerMachineFingerprint != null ||
             CodeDisclosureIntegrity.Hash(request.InputsJson) != request.InputDigest ||
-            await context.GpuMiniTasks.AnyAsync(value => value.Id == request.MiniTaskId || value.IdempotencyKey == $"embedding-gpu:{request.MiniTaskId:N}", ct) ||
+            retiredUnadmittedTaskId.HasValue && retiredUnadmittedTaskId != request.MiniTaskId ||
+            await context.GpuMiniTasks.AnyAsync(value => value.Id != retiredUnadmittedTaskId &&
+                (value.Id == request.MiniTaskId || value.IdempotencyKey == $"embedding-gpu:{request.MiniTaskId:N}"), ct) ||
             await context.GpuExecutorResultReceipts.AnyAsync(value => value.MiniTaskId == request.MiniTaskId, ct) ||
             await context.EmbeddingGpuRequests.AnyAsync(value => value.ParentJobId == job.Id && value.MiniTaskId != request.MiniTaskId && value.State < 2, ct)) Refuse();
         GpuInput[] inputs;

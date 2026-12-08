@@ -753,6 +753,36 @@ public sealed class SourceReconciliationIntegrationTests(NativeSqlServerFixture 
     }
 
     [NativeSqlServerFact]
+    public async Task Blocked_return_does_not_restore_a_suppressed_revision_with_an_existing_retained_artifact()
+    {
+        var now = DateTimeOffset.Parse("2026-08-09T00:00:00+00:00");
+        var rootId = Guid.NewGuid();
+        var row = Root(rootId, now);
+        var root = SourceRootConfiguration.Restore(new SourceRootId(rootId), row.CanonicalPath, "Test", true, false,
+            16 * 1024 * 1024, [], [], [], TimeSpan.FromDays(7), SourceRootState.Enabled, 1);
+        await using (var setup = CreateContext())
+        {
+            setup.SourceRootConfigurations.Add(row);
+            await setup.SaveChangesAsync();
+        }
+
+        const string hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        var file = new SourceDiscoveredFile(Path.Combine(row.CanonicalPath, "Guide.txt"), "Guide.txt", "stable:return",
+            "text"u8.ToArray(), true, hash, 4, now,
+            new SourceClassificationResult(SourceClassification.AcceptedUtf8Text, "text", null));
+        var store = CreateStore(now);
+        var revision = await store.ConvergeRevisionAndArtifactAsync(root, file,
+            new SourceArtifactReceipt(SourceArtifactId.New(), hash, "sha256\\cc\\c.bin", 4, false), default);
+        await store.SuppressUnseenAsync(root.Id, new HashSet<SourceRevisionId>(), default);
+
+        await store.ConvergeBlockedRevisionAsync(root, file, "artifact-retention-failed", default);
+
+        await using var verification = CreateContext();
+        Assert.NotNull((await verification.SourceRevisions.SingleAsync(value => value.Id == revision.Value)).SuppressedAtUtc);
+        Assert.Single(await verification.SourceArtifacts.Where(value => value.SourceRevisionId == revision.Value).ToListAsync());
+    }
+
+    [NativeSqlServerFact]
     public async Task Rename_history_reuses_the_matching_immutable_A_revision_when_A_returns_after_B()
     {
         var now = DateTimeOffset.Parse("2026-08-09T00:00:00+00:00");

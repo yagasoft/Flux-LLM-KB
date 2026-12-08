@@ -216,14 +216,14 @@ public sealed class SqlEmbeddingCheckpointStore(
         => ValidateStoredVectorsAsync(context, draft, work.Job.PipelineRecordId.Value, work.Job.SourceRevision, ct);
 
     internal static async Task ValidateStoredVectorsAsync(FluxKnowledgeDbContext context, IndexGenerationEntity draft,
-        Guid recordId, long sourceRevision, CancellationToken ct)
+        Guid recordId, long sourceRevision, CancellationToken ct, bool allowLegacySearchInput = false)
     {
         var chunks = Chunks(context, recordId, sourceRevision);
         if (await context.Vectors.LongCountAsync(vector => vector.IndexGenerationId == draft.Id, ct).ConfigureAwait(false) != draft.VectorCount ||
             await context.Vectors.AnyAsync(vector => vector.IndexGenerationId == draft.Id && (vector.IsDeleted ||
                 vector.SourceRevision != sourceRevision || vector.ModelFingerprint != draft.ModelFingerprint || vector.Dimensions != draft.Dimensions ||
-                vector.SearchInputHash == null || !chunks.Any(chunk => chunk.Id == vector.TextChunkId &&
-                    chunk.ContentHash == vector.TextChunkContentHash && chunk.SearchInputHash == vector.SearchInputHash)), ct).ConfigureAwait(false))
+                !chunks.Any(chunk => chunk.Id == vector.TextChunkId && chunk.ContentHash == vector.TextChunkContentHash &&
+                    (vector.SearchInputHash == null ? allowLegacySearchInput : chunk.SearchInputHash == vector.SearchInputHash))), ct).ConfigureAwait(false))
             throw new InvalidOperationException("embedding-checkpoint-stored-input-invalid");
     }
 
@@ -234,9 +234,9 @@ public sealed class SqlEmbeddingCheckpointStore(
         => ReadCheckpointChecksumAsync(context, draft, work.Job.PipelineRecordId.Value, work.Job.SourceRevision, requireComplete, ct);
 
     internal static async Task<string> ReadCheckpointChecksumAsync(FluxKnowledgeDbContext context, IndexGenerationEntity draft,
-        Guid recordId, long sourceRevision, bool requireComplete, CancellationToken ct)
+        Guid recordId, long sourceRevision, bool requireComplete, CancellationToken ct, bool allowLegacySearchInput = false)
     {
-        await ValidateStoredVectorsAsync(context, draft, recordId, sourceRevision, ct).ConfigureAwait(false);
+        await ValidateStoredVectorsAsync(context, draft, recordId, sourceRevision, ct, allowLegacySearchInput).ConfigureAwait(false);
         if (requireComplete && await Chunks(context, recordId, sourceRevision).LongCountAsync(ct).ConfigureAwait(false) != draft.VectorCount)
             throw new InvalidOperationException("embedding-checkpoint-incomplete");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -254,7 +254,7 @@ public sealed class SqlEmbeddingCheckpointStore(
             if (page.Length == 0) break;
             foreach (var vector in page)
             {
-                ValidateStoredPayload(vector, vector.TextChunk, draft);
+                ValidateStoredPayload(vector, vector.TextChunk, draft, allowLegacySearchInput);
                 hash.AppendData(vector.Values);
             }
             lastOrdinal = page[^1].TextChunk.Ordinal;
@@ -263,11 +263,14 @@ public sealed class SqlEmbeddingCheckpointStore(
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
-    internal static void ValidateStoredPayload(VectorEntity vector, TextChunkEntity chunk, IndexGenerationEntity draft)
+    internal static void ValidateStoredPayload(VectorEntity vector, TextChunkEntity chunk, IndexGenerationEntity draft,
+        bool allowLegacySearchInput = false)
     {
         if (vector.ModelFingerprint != draft.ModelFingerprint || vector.Dimensions != draft.Dimensions ||
             vector.Values.Length != draft.Dimensions * sizeof(float) || Convert.ToHexStringLower(SHA256.HashData(vector.Values)) != vector.PayloadChecksum ||
-            ToCanonical(chunk).SearchInputHash != vector.SearchInputHash || chunk.SearchInputHash != vector.SearchInputHash)
+            (vector.SearchInputHash is null && allowLegacySearchInput
+                ? ToCanonical(chunk).SearchInputHash != chunk.SearchInputHash
+                : ToCanonical(chunk).SearchInputHash != vector.SearchInputHash || chunk.SearchInputHash != vector.SearchInputHash))
             throw new InvalidOperationException("embedding-checkpoint-stored-payload-invalid");
         var values = new float[draft.Dimensions];
         Buffer.BlockCopy(vector.Values, 0, values, 0, vector.Values.Length);

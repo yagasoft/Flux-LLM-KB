@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence.Entities;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
 using FluxKnowledge.Integration.Tests.Support;
@@ -12,6 +13,50 @@ namespace FluxKnowledge.Integration.Tests.Sources;
 
 public sealed class SourceJournalMigrationDeploymentTests(NativeSqlServerFixture fixture) : IClassFixture<NativeSqlServerFixture>
 {
+    [NativeSqlServerFact]
+    public async Task Namespace_gap_upgrade_preserves_the_legacy_deadline_and_does_not_invent_a_coverage_receipt()
+    {
+        const string predecessor = "20261122215123_ScheduleRecursiveOutlookCapture";
+        const string successor = "20261201234054_ScheduleSourceNamespaceGapReconciliation";
+        await using var database = await fixture.CreateMigrationDatabaseAsync(predecessor);
+        await using var db = database.CreateContext();
+        var rootId = Guid.NewGuid();
+        var scanAt = DateTimeOffset.UtcNow.AddDays(-1);
+        var due = scanAt.AddMinutes(15);
+        db.SourceRootConfigurations.Add(new() { Id = rootId, CanonicalPath = $@"I:\synthetic-namespace-migration-{rootId:N}",
+            DisplayName = "Namespace migration fixture", ConfigurationRevision = 1, ReconciliationCadenceSeconds = 604800,
+            CreatedAtUtc = scanAt, UpdatedAtUtc = scanAt, LastScanCompletedAtUtc = scanAt });
+        await db.SaveChangesAsync();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO dbo.SourceRootScanStates (
+                SourceRootId, VolumeIdentity, PolicyFingerprint, BaselineEpoch, RecoveryRequired, RecoveryInProgress,
+                RecoveryGeneration, NamespaceComplete, NamespaceGeneration, Mode, BaselineStartUsn, CoveredUsn, Generation,
+                LastReconciliationAtUtc, AncestorReconciliationDueAtUtc, VerificationPolicyJson, VerificationPolicyRevision, VerificationPaused)
+            VALUES ({rootId}, {"fixture-volume"}, {"fixture-policy"}, 3, 0, 0, 2, 0, 7, {"JournalPartial"}, 90, 100, 5,
+                {scanAt}, {due}, {"{}"}, 1, 0);
+            """);
+
+        var script = await File.ReadAllTextAsync(Path.Combine(FluxKnowledge.Testing.RepositoryFiles.Root(),
+            "scripts", "deploy", "source-namespace-gap-reconciliation-up.sql"));
+        await using (var transaction = await db.Database.BeginTransactionAsync())
+        {
+            foreach (var batch in Regex.Split(script, @"(?m)^[ \t]*GO[ \t]*\r?$").Where(batch => !string.IsNullOrWhiteSpace(batch)))
+                await db.Database.ExecuteSqlRawAsync(batch);
+            await transaction.CommitAsync();
+        }
+        Assert.Contains(successor, await db.Database.GetAppliedMigrationsAsync());
+        Assert.DoesNotContain(successor, await db.Database.GetPendingMigrationsAsync());
+        var state = await db.SourceRootScanStates.AsNoTracking().SingleAsync(x => x.SourceRootId == rootId);
+        Assert.Equal(scanAt, state.LastReconciliationAtUtc);
+        Assert.Equal(due, state.AncestorReconciliationDueAtUtc);
+        Assert.Equal(7, state.NamespaceGeneration);
+        Assert.Equal(100, state.CoveredUsn);
+        Assert.Null(state.LastNamespaceCoverageAtUtc);
+        Assert.Null(state.LastNamespaceCoverageGeneration);
+        Assert.Null(state.EarlyReconciliationDueAtUtc);
+        Assert.Null(state.EarlyReconciliationRequestId);
+    }
+
     [NativeSqlServerFact]
     public async Task Already_applied_window_eligibility_successor_round_trips_its_durable_journal_intent()
     {

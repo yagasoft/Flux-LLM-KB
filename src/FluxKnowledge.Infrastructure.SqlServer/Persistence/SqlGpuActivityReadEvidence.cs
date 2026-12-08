@@ -1,4 +1,5 @@
 using FluxKnowledge.Application.Gpu;
+using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Domain.Gpu;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -12,9 +13,9 @@ public enum SqlGpuActivityReadPurpose { Overview, Jobs, GpuTasks, Files }
 /// whole sample if its enclosing ActivityReadFence changes. Separate statements
 /// avoid taking cross-table reader locks opposite to scheduler write order.
 /// </summary>
-public sealed record SqlGpuActivityReadEvidence(string OwnedTasksJson, int UncertainCapacitySlots,
+public sealed partial record SqlGpuActivityReadEvidence(string OwnedTasksJson, int UncertainCapacitySlots,
     string ReleasedOutcomesJson = "[]", string RemovedInputIdsJson = "[]",
-    string RemovedJobBlockersJson = "[]", string RemovedGpuBlockersJson = "[]")
+    string RemovedJobBlockersJson = "[]", string RemovedGpuBlockersJson = "[]", string SettledOcrJson = "[]")
 {
     private static readonly string RemovedSourceGpuTasksSql = $$"""
         SELECT task.Id, task.BatchId, task.AdmissionGeneration, task.State, task.ModelRuntimeKey, task.SettingsFingerprint
@@ -34,7 +35,8 @@ public sealed record SqlGpuActivityReadEvidence(string OwnedTasksJson, int Uncer
             // Prefer all admitted work, then a bounded recent receipt-proof window.
             // Older unproved outcomes remain visible; this never rewrites history.
             .OrderBy(t => t.ExecutionState).ThenByDescending(t => t.CreatedSequence).Take(4096)
-            .Select(t => new { t.Id, t.BatchId, t.AdmissionGeneration, t.ExecutionState, t.ModelRuntimeKey, t.SettingsFingerprint })
+            .Select(t => new { t.Id, t.ParentJobId, t.SourceRevision, t.BatchId, t.AdmissionGeneration, t.ExecutionState,
+                t.ModelRuntimeKey, t.SettingsFingerprint })
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
         var removedInputIds = await SqlRemovedSourceWork.ReadRemovedInputIdsAsync(context, cancellationToken).ConfigureAwait(false);
         var removedTasks = removedInputIds == "[]" || !(needsJobBlockers || needsTaskBlockers) ? [] :
@@ -92,8 +94,42 @@ public sealed record SqlGpuActivityReadEvidence(string OwnedTasksJson, int Uncer
                 d.CapacitySlotKey == batch.CapacitySlotKey && d.OwnerKey == batch.OwnerKey &&
                 byTask[t.Id].Any(r => r.DispatchId == d.DispatchId && r.BatchId == batch.Id &&
                     r.ExecutorKey == d.ExecutorKey && r.AdmissionGeneration == t.AdmissionGeneration)))
-            .Select(t => t.Id).ToArray();
+            .Select(t => t.Id).ToHashSet();
+        if (needsTaskBlockers)
+            released.UnionWith(await ReadReconciledInteractiveAsync(context, cancellationToken).ConfigureAwait(false));
         var occupiedBatches = slots.Where(slot => slot.ActiveBatchId.HasValue).Select(slot => slot.ActiveBatchId!.Value).ToHashSet();
+        var settledOcrIds = purpose != SqlGpuActivityReadPurpose.GpuTasks ? [] : tasks.Where(task =>
+            task.ExecutionState == (int)GpuMiniTaskExecutionState.OutcomeUncertain && task.ParentJobId != null &&
+            task.BatchId is { } batchId && !occupiedBatches.Contains(batchId) && batches.TryGetValue(batchId, out var batch) &&
+            batch.AdmissionGeneration == task.AdmissionGeneration && batch.ItemCount == 1 &&
+            batch.State == (int)GpuBatchState.Released && batch.ModelRuntimeKey == task.ModelRuntimeKey &&
+            batch.SettingsFingerprint == task.SettingsFingerprint).Select(task => task.Id).ToArray();
+        var ocrRequests = settledOcrIds.Length == 0 ? [] : await context.DocumentOcrRequests.AsNoTracking()
+            .Where(request => settledOcrIds.Contains(request.MiniTaskId) &&
+                request.ExecutionPhase == (int)DocumentOcrExecutionPhase.Settled &&
+                request.RecoveryReason == "document-ocr-source-withdrawn" && request.ResultJson == null && request.ResultDigest == null &&
+                request.NativeCleanupConfirmedAtUtc != null && request.ExecutionInstanceId != null &&
+                (request.CleanupProofKind == (int)DocumentOcrCleanupKind.VerifiedUnstarted && request.NativeProcessId == null ||
+                 request.CleanupProofKind == (int)DocumentOcrCleanupKind.OwnedJobEmpty && request.NativeProcessId > 0 &&
+                    request.NativeProcessStartedAtUtc != null))
+            .Select(request => new { request.MiniTaskId, request.ParentJobId, request.SourceRevision, request.ModelRuntimeKey,
+                request.SettingsFingerprint, request.ExecutionDispatchId, request.ExecutionBatchId, request.ExecutionAdmissionGeneration })
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        var ocrByTask = ocrRequests.ToLookup(request => request.MiniTaskId);
+        var candidateOcrIds = ocrRequests.Select(request => request.MiniTaskId).ToArray();
+        var ocrResultIds = candidateOcrIds.Length == 0 ? [] : await context.GpuExecutorResultReceipts.AsNoTracking()
+            .Where(receipt => candidateOcrIds.Contains(receipt.MiniTaskId)).Select(receipt => receipt.MiniTaskId)
+            .Distinct().ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        var hasOcrResultReceipt = ocrResultIds.ToHashSet();
+        var settledOcr = tasks.Where(task => task.BatchId != null && !hasOcrResultReceipt.Contains(task.Id) &&
+            ocrByTask[task.Id].Any(request => request.ParentJobId == task.ParentJobId &&
+            request.SourceRevision == task.SourceRevision && request.ExecutionBatchId == task.BatchId &&
+            request.ExecutionAdmissionGeneration == task.AdmissionGeneration && request.ModelRuntimeKey == task.ModelRuntimeKey &&
+            request.SettingsFingerprint == task.SettingsFingerprint && byBatch[task.BatchId.Value].Any(dispatch =>
+                dispatch.DispatchId == request.ExecutionDispatchId && dispatch.State == (int)GpuExecutorDispatchState.Terminal &&
+                dispatch.ExecutorKey == PaddleOcrVlmRuntimeContract.ExecutorKey && dispatch.AdmissionGeneration == task.AdmissionGeneration &&
+                dispatch.OwnerKey == batches[task.BatchId.Value].OwnerKey && dispatch.CapacitySlotKey == batches[task.BatchId.Value].CapacitySlotKey)))
+            .Select(task => task.Id).ToArray();
         var removedBatchIds = removedTasks.Select(task => task.BatchId).ToHashSet();
         var reconcileIds = batches.Values.Where(batch => removedBatchIds.Contains(batch.Id) &&
             batch.State == (int)GpuBatchState.CapacityUncertain && !occupiedBatches.Contains(batch.Id)).Select(batch => batch.Id).ToArray();
@@ -137,7 +173,8 @@ public sealed record SqlGpuActivityReadEvidence(string OwnedTasksJson, int Uncer
         }
         var (jobBlockers, gpuBlockers) = await SqlRemovedSourceWork.ReadBlockersAsync(context, removedInputIds,
             JsonSerializer.Serialize(removedReleases), needsJobBlockers, needsTaskBlockers, cancellationToken).ConfigureAwait(false);
-        return new(JsonSerializer.Serialize(owned), uncertain, JsonSerializer.Serialize(released), removedInputIds, jobBlockers, gpuBlockers);
+        return new(JsonSerializer.Serialize(owned), uncertain, JsonSerializer.Serialize(released), removedInputIds, jobBlockers,
+            gpuBlockers, JsonSerializer.Serialize(settledOcr));
     }
 
     private sealed record TaskProof(Guid Id, Guid BatchId, long AdmissionGeneration, bool HasActive, bool HasPending);

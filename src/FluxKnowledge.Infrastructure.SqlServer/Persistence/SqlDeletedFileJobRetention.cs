@@ -128,6 +128,7 @@ internal sealed class SqlDeletedFileJobRetention
             END
         INNER JOIN SourceRootConfigurations root ON root.Id = physical.SourceRootId
         WHERE root.State = {{(int)SourceRootState.Enabled}} AND physical.SuppressedAtUtc <= @cutoff
+          AND record.CheckpointSupersededAtUtc IS NULL
           AND job.PublicState IN ({{(int)PublicJobState.Completed}}, {{(int)PublicJobState.Failed}})
           AND job.LeaseOwner IS NULL AND job.LeaseExpiresAtUtc IS NULL
           AND {{SqlRemovedSourceWork.RemovalWitness("physical", includeLegacy: false)}}

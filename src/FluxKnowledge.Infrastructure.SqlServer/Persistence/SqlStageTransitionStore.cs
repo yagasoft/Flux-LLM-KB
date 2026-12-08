@@ -201,6 +201,9 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
             {
                 throw new InvalidOperationException("visio-source-unavailable");
             }
+            if (RevalidateVisioBinding is not null &&
+                !await RevalidateVisioBinding(context, cancellationToken).ConfigureAwait(false))
+                throw new SourceWorkDeferredException();
         }
 
         var artifact = new ArtifactEntity
@@ -478,21 +481,75 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
                     await using var context = await _contextFactory
                         .CreateDbContextAsync(cancellationToken)
                         .ConfigureAwait(false);
-                    await FailWithinTransactionAsync(context, request, cancellationToken)
+                    await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
                         .ConfigureAwait(false);
+                    await PersistFailureAsync(context, request, cancellationToken)
+                        .ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 })
             .ConfigureAwait(false);
     }
 
-    private async Task FailWithinTransactionAsync(
-        FluxKnowledgeDbContext context,
-        StageFailureRequest request,
+    internal Func<FluxKnowledgeDbContext, CancellationToken, Task<bool>>? RevalidateVisioBinding { get; init; }
+
+    internal async ValueTask<bool> TryFailOwnedVisioAsync(
+        Func<FluxKnowledgeDbContext, CancellationToken, Task<(StageFailureRequest Request, SourceActivityEntity Activity,
+            JobEntity Job, OutboxMessageEntity Delivery, bool SourceRemoved)?>> revalidate,
         CancellationToken cancellationToken)
     {
-        await using var transaction = await context.Database
-            .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
+        await using var execution = await _contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await execution.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var context = await _contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
+                .ConfigureAwait(false);
+            await SqlPublishedPassageSelection.AcquireFenceAsync(context, cancellationToken).ConfigureAwait(false);
+            // Decide removal versus ordinary failure while holding the exact source, job and delivery.
+            if (await revalidate(context, cancellationToken).ConfigureAwait(false) is not { } candidate)
+                return false;
+            if (candidate.SourceRemoved)
+                await RetireDrainedVisioAsync(context, candidate.Activity, candidate.Job, candidate.Delivery, cancellationToken).ConfigureAwait(false);
+            else
+                await PersistFailureAsync(context, candidate.Request, cancellationToken, candidate.Activity.Id).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }).ConfigureAwait(false);
+    }
 
+    private async Task RetireDrainedVisioAsync(FluxKnowledgeDbContext context, SourceActivityEntity activity,
+        JobEntity job, OutboxMessageEntity delivery, CancellationToken token)
+    {
+        var now = _timeProvider.GetUtcNow();
+        const string removed = "source-removed";
+        await context.JobAttempts.Where(attempt => attempt.JobId == job.Id && attempt.CompletedAtUtc == null &&
+                attempt.AttemptNumber == job.AttemptCount && attempt.LeaseOwner == job.LeaseOwner &&
+                attempt.LeaseGeneration == job.LeaseGeneration)
+            .ExecuteUpdateAsync(set => set.SetProperty(attempt => attempt.CompletedAtUtc, now)
+                .SetProperty(attempt => attempt.Outcome, removed), token).ConfigureAwait(false);
+        job.PublicState = (int)PublicJobState.Failed;
+        job.Reason = removed;
+        job.ErrorDetails = null;
+        job.LeaseOwner = null;
+        job.LeaseExpiresAtUtc = null;
+        delivery.LeaseOwner = null;
+        delivery.LeaseExpiresAtUtc = null;
+        activity.State = (int)SourceActivityState.CancelledSuperseded;
+        activity.Reason = removed;
+        activity.UpdatedAtUtc = now;
+        OperatorEventAppender.Add(context, new OperatorEventDraft("pipeline.removed_visio_claim_drained", "pipeline",
+            "information", "desktop-companion", now, PipelineRecordId: job.PipelineRecordId,
+            SourceRevisionId: activity.SourceRevisionId, SourceActivityId: activity.Id,
+            Details: new { jobId = job.Id, deliveryId = delivery.Id, jobLeaseGeneration = job.LeaseGeneration,
+                deliveryLeaseGeneration = delivery.LeaseGeneration }));
+        await context.SaveChangesAsync(token).ConfigureAwait(false);
+    }
+
+    private async Task PersistFailureAsync(
+        FluxKnowledgeDbContext context,
+        StageFailureRequest request,
+        CancellationToken cancellationToken,
+        Guid? selectedActivityId = null)
+    {
         var dispatch = await context.OutboxMessages.SingleOrDefaultAsync(
                 message =>
                     message.Id == request.DispatchMessage.DispatchMessageId.Value &&
@@ -508,11 +565,7 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
                 "The claimed DispatchMessage does not match a durable delivery.");
         }
 
-        if (dispatch.DispatchedAtUtc is not null)
-        {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return;
-        }
+        if (dispatch.DispatchedAtUtc is not null) return;
 
         ValidateDispatchLease(dispatch, request.DispatchMessage);
         var failed = await context.Database.ExecuteSqlInterpolatedAsync(
@@ -545,6 +598,7 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
             .Include(value => value.SourceRevision)
             .Where(value => value.ResultingPipelineRecordId == request.CurrentJob.PipelineRecordId.Value &&
                 value.ResultingPipelineRecordRevision == request.CurrentJob.SourceRevision &&
+                (selectedActivityId == null || value.Id == selectedActivityId) &&
                 (value.State == (int)SourceActivityState.Pending || value.State == (int)SourceActivityState.Running ||
                  value.State == (int)SourceActivityState.FailedRetryable || value.State == (int)SourceActivityState.DeferredUnsupported))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
@@ -557,6 +611,7 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
                  [UpdatedAtUtc] = {terminalAtUtc}
              WHERE [ResultingPipelineRecordId] = {request.CurrentJob.PipelineRecordId.Value}
                AND [ResultingPipelineRecordRevision] = {request.CurrentJob.SourceRevision}
+               AND ({selectedActivityId} IS NULL OR [Id] = {selectedActivityId})
                AND [State] IN (
                    {(int)SourceActivityState.Pending},
                    {(int)SourceActivityState.Running},
@@ -598,7 +653,6 @@ public sealed partial class SqlStageTransitionStore : IStageTransitionStore
                 request.DispatchMessage,
                 cancellationToken)
             .ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<ValidatedClaim> ValidateClaimAsync(

@@ -52,6 +52,11 @@ public sealed class RecoveryReferenceDeploymentTests(NativeSqlServerFixture fixt
             RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var value in new[] { "-NoProfile", "-File", Path.Combine(source, "tests", "native", script),
             "-SourceRoot", source, "-ExpectedDatabase", target.DatabaseName }) start.ArgumentList.Add(value);
+        if (script == "recovery-reference-deployment.ps1")
+        {
+            start.ArgumentList.Add("-WebAssembly");
+            start.ArgumentList.Add(typeof(FluxKnowledge.Web.Mcp.NativeV1McpTools).Assembly.Location);
+        }
         start.Environment["FLUXKNOWLEDGE_RECOVERY_REFERENCE_TEST_SQL"] = target.ConnectionString;
         using var child = Process.Start(start)!;
         var output = child.StandardOutput.ReadToEndAsync(); var error = child.StandardError.ReadToEndAsync();

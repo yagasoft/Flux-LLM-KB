@@ -162,10 +162,10 @@ public sealed class SqlSourceRootWatchStore(IDbContextFactory<FluxKnowledgeDbCon
         if (membership) Merge(".", SourcePendingReasons.GitMembership, false, now);
         if (uncertain)
         {
-            scan.NamespaceComplete = false; scan.NamespaceGeneration++;
-            scan.UnresolvedThroughUsn ??= scan.CoveredUsn;
-            if (scan.Mode == "Journal") scan.Mode = "JournalPartial";
-            var due = (scan.LastReconciliationAtUtc ?? batch.FirstSignalAtUtc).AddSeconds(root.ReconciliationCadenceSeconds);
+            SqlSourceIncrementalState.ObserveNamespaceGap(scan, "watcher-paths-incomplete", scan.CoveredUsn);
+            if (healthy)
+                SqlSourceIncrementalState.ScheduleEarlyReconciliation(scan, root, now);
+            var due = (SqlSourceIncrementalState.WeeklyAnchor(scan, root) ?? batch.FirstSignalAtUtc).AddSeconds(root.ReconciliationCadenceSeconds);
             Merge(".", SourcePendingReasons.NamespaceMetadata | SourcePendingReasons.RemovalPending, true, due > now ? due : now);
         }
         OperatorEventAppender.Add(context, new OperatorEventDraft("watch.batch_detected", "watch", "information", "source-watcher", now,
@@ -207,7 +207,8 @@ public sealed class SqlSourceRootWatchStore(IDbContextFactory<FluxKnowledgeDbCon
         var state = await db.SourceRootScanStates.SingleOrDefaultAsync(x => x.SourceRootId == root.Id, ct).ConfigureAwait(false);
         var generation = Math.Max(state?.Generation ?? 0, pending.Values.Select(x => x.Generation).DefaultIfEmpty(0).Max()) + 1;
         if (state is not null) state.Generation = generation;
-        if (uncertain && state is not null) { state.NamespaceComplete = false; state.NamespaceGeneration++; }
+        if (uncertain && state is not null)
+            SqlSourceIncrementalState.ObserveNamespaceGap(state, "watcher-paths-incomplete");
         foreach (var hint in hints)
         {
             var path = SqlSourceChangeJournalStore.NormaliseRelative(hint.RelativePath);
@@ -224,7 +225,7 @@ public sealed class SqlSourceRootWatchStore(IDbContextFactory<FluxKnowledgeDbCon
             item.Generation = generation;
             if (path != ".") item.LastUnjournaledGeneration = generation;
             item.LastContentUsn ??= 0;
-            var metadataDue = (state?.LastReconciliationAtUtc ?? root.LastScanCompletedAtUtc ?? batch.FirstSignalAtUtc)
+            var metadataDue = (SqlSourceIncrementalState.WeeklyAnchor(state, root) ?? batch.FirstSignalAtUtc)
                 .Add(SourcePolicyDefaults.MetadataReconciliationCadence);
             item.NotBeforeUtc = path == "." && metadataDue > now ? metadataDue : now;
             item.FirstObservedAtUtc ??= batch.FirstSignalAtUtc;

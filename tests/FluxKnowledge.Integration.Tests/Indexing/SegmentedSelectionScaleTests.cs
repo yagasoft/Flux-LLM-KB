@@ -432,7 +432,7 @@ public sealed partial class SegmentedSelectionScaleTests(NativeSqlServerFixture 
         }
     }
 
-    private static Task SeedUnrelatedAsync(FluxKnowledgeDbContext db, long templateVector, int count, bool unpublished = false) => db.Database.ExecuteSqlInterpolatedAsync($"""
+    internal static Task SeedUnrelatedAsync(FluxKnowledgeDbContext db, long templateVector, int count, bool unpublished = false) => db.Database.ExecuteSqlInterpolatedAsync($"""
             DECLARE @chunks TABLE ([Id] bigint NOT NULL);
             DECLARE @ordinal int = (SELECT MAX([Ordinal]) FROM [TextChunks] WHERE [ArtifactId] =
                 (SELECT [ArtifactId] FROM [TextChunks] WHERE [Id] = (SELECT [TextChunkId] FROM [Vectors] WHERE [VectorId] = {templateVector})));

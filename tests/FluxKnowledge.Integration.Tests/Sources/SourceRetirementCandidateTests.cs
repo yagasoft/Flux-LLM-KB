@@ -1,6 +1,7 @@
 using FluxKnowledge.Application.Gpu;
 using FluxKnowledge.Domain.Gpu;
 using FluxKnowledge.Domain.Jobs;
+using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence.Entities;
 using FluxKnowledge.Integration.Tests.Support;
@@ -17,6 +18,49 @@ public sealed class SourceRetirementCandidateTests(NativeSqlServerFixture fixtur
 {
     public Task InitializeAsync() => SqlTestData.ClearPhase3SourceDataAsync(fixture);
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [NativeSqlServerFact]
+    public async Task Return_capture_selection_keeps_completed_history_out_of_the_quiet_scan_path()
+    {
+        await using var scenario = await DeletedSourceRecoveryIntegrationTests.Scenario.CreateAsync(fixture.ConnectionString);
+        await using var db = scenario.Factory.CreateDbContext();
+        var root = scenario.Claim.SourceRoot;
+        var now = DateTimeOffset.UtcNow;
+        db.SourceRevisions.AddRange(Enumerable.Range(1, 6000).Select(i => new SourceRevisionEntity
+        {
+            Id = Guid.NewGuid(), SourceRootId = root.Id.Value, StableSourceIdentity = "rediscovery-history:" + i,
+            Revision = 1, ContentSha256 = new string('a', 64), DiscoveredAtUtc = now, Extension = ".txt",
+            CanonicalPath = Path.Combine(scenario.Files, "history", i + ".txt")
+        }));
+        var live = await db.SourceRevisions.Where(source => source.CanonicalPath == Path.Combine(scenario.Files, "keeper.txt"))
+            .Select(source => source.Id).SingleAsync();
+        SourceActivityEntity MakeActivity(Guid owner, SourceActivityState state) => new()
+        {
+            Id = Guid.NewGuid(), SourceRevisionId = owner, ActivityKind = (int)SourceActivityKind.TextExtraction,
+            ExecutionClass = (int)ExecutionClass.InProcess, State = (int)state, CreatedAtUtc = now, UpdatedAtUtc = now,
+            ProcessorVersion = "test-checkpoint", InputFingerprint = "test-checkpoint"
+        };
+        db.SourceActivities.AddRange(db.ChangeTracker.Entries<SourceRevisionEntity>()
+            .Select(entry => MakeActivity(entry.Entity.Id, SourceActivityState.Completed)).ToArray());
+        var pending = MakeActivity(live, SourceActivityState.CancelledSuperseded);
+        pending.Reason = "source-removed";
+        db.SourceActivities.Add(pending);
+        await db.SaveChangesAsync();
+
+        var statistics = new List<string>();
+        await db.Database.OpenConnectionAsync();
+        ((SqlConnection)db.Database.GetDbConnection()).InfoMessage += (_, message) => statistics.Add(message.Message);
+        await db.Database.ExecuteSqlRawAsync("SET STATISTICS IO ON;");
+        var candidates = await SqlSourceWorkRecovery.ReadOwnersRequiringCaptureAsync(db, root, default);
+        await db.Database.ExecuteSqlRawAsync("SET STATISTICS IO OFF;");
+        var reads = statistics.SelectMany(message => Regex.Matches(message, @"(?<!lob )logical reads (\d+),"))
+            .Sum(match => long.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture));
+        output.WriteLine($"Return capture selection with 6000 unrelated completed items: {reads} logical reads.");
+        output.WriteLine(string.Join('\n', statistics));
+
+        Assert.Equal(live, Assert.Single(candidates));
+        Assert.InRange(reads, 1, 512);
+    }
 
     [NativeSqlServerTheory]
     [InlineData(false)]

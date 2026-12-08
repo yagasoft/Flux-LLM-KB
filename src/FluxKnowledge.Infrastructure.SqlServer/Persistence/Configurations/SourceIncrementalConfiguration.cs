@@ -20,6 +20,7 @@ public sealed class SourceRootScanStateConfiguration : IEntityTypeConfiguration<
     public void Configure(EntityTypeBuilder<SourceRootScanStateEntity> b)
     {
         b.ToTable("SourceRootScanStates"); b.HasKey(x => x.SourceRootId);
+        b.Property(x => x.NamespaceGapReason).HasMaxLength(64);
         b.HasOne<SourceRootConfigurationEntity>().WithOne().HasForeignKey<SourceRootScanStateEntity>(x => x.SourceRootId).OnDelete(DeleteBehavior.Cascade);
         b.Property(x => x.VolumeIdentity).HasMaxLength(64); b.Property(x => x.PolicyFingerprint).HasMaxLength(64);
         b.Property(x => x.Mode).HasMaxLength(32); b.Property(x => x.Reason).HasMaxLength(128);

@@ -95,7 +95,9 @@ public sealed partial class SqlSourceVerificationStore(IDbContextFactory<FluxKno
     public async ValueTask<SourceVerificationStatus?> ReadAsync(SourceRootId rootId, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        if (!await db.SourceRootConfigurations.AnyAsync(x => x.Id == rootId.Value, cancellationToken).ConfigureAwait(false)) return null;
+        var root = await db.SourceRootConfigurations.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == rootId.Value, cancellationToken).ConfigureAwait(false);
+        if (root is null) return null;
         var state = await db.SourceRootScanStates.AsNoTracking().SingleOrDefaultAsync(x => x.SourceRootId == rootId.Value, cancellationToken).ConfigureAwait(false);
         var run = await db.SourceVerificationRuns.AsNoTracking().Where(x => x.SourceRootId == rootId.Value)
             .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
@@ -122,12 +124,25 @@ public sealed partial class SqlSourceVerificationStore(IDbContextFactory<FluxKno
             .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
         var approved = options.Enabled && (string.IsNullOrEmpty(state?.VolumeIdentity) ||
             options.ApprovedVolumes.Contains(state.VolumeIdentity, StringComparer.OrdinalIgnoreCase));
+        var mode = approved ? state?.Mode ?? "BaselineRequired" : "Fallback";
+        DateTimeOffset? earlyDue = null;
+        if (options.Enabled && state is { Mode: "Journal" or "JournalPartial", RecoveryRequired: false } &&
+            options.ApprovedVolumes.Contains(state.VolumeIdentity, StringComparer.OrdinalIgnoreCase) &&
+            SqlSourceIncrementalState.MatchesEarlyReconciliationConfiguration(root, state.PolicyFingerprint))
+        {
+            if (state.EarlyReconciliationRequestId is not null)
+                earlyDue = await SqlSourceIncrementalState.ReadEarlyFollowUpDueAsync(db, root, state, cancellationToken).ConfigureAwait(false);
+            else if (state.EarlyReconciliationDueAtUtc is not null &&
+                await SqlSourceIncrementalState.HasEarlyRequestBudgetAsync(db, root, state, cancellationToken).ConfigureAwait(false))
+                earlyDue = state.EarlyReconciliationDueAtUtc;
+            if (state.AncestorReconciliationDueAtUtc <= earlyDue) earlyDue = null;
+        }
         return new(rootId, policy, state?.VerificationPaused ?? false, state?.LastVerifiedAtUtc, status)
         {
             FeatureEnabled = options.Enabled && SourcePolicyDefaults.ChecksumVerificationEnabled,
             NextWindowAtUtc = SourcePolicyDefaults.ChecksumVerificationEnabled ? window.Start : null,
             WindowEndAtUtc = SourcePolicyDefaults.ChecksumVerificationEnabled ? window.End : null,
-            Scanning = new(approved ? state?.Mode ?? "BaselineRequired" : "Fallback",
+            Scanning = new(mode,
                 approved ? state?.Reason : options.Enabled ? "journal-volume-not-approved" : "journal-disabled-metadata-fallback",
                 state?.BaselineEpoch ?? 0, state?.NamespaceComplete ?? false,
                 state is null || state.RecoveryRequired, state?.LastReconciliationAtUtc,
@@ -139,7 +154,23 @@ public sealed partial class SqlSourceVerificationStore(IDbContextFactory<FluxKno
                 JournalUnavailableSinceUtc = checkpoint?.UnavailableSinceUtc,
                 JournalFailureCode = checkpoint?.LastFailureCode,
                 UnresolvedThroughUsn = state?.UnresolvedThroughUsn,
-                NamespaceObligations = pending?.Namespace ?? 0
+                NamespaceObligations = pending?.Namespace ?? 0,
+                NamespaceGeneration = state?.NamespaceGeneration ?? 0,
+                LastNamespaceCoverageGeneration = state?.LastNamespaceCoverageGeneration,
+                LastNamespaceCoverageAtUtc = state?.LastNamespaceCoverageAtUtc,
+                HasCurrentFallbackMetadataCoverage = mode == "Fallback" &&
+                    state is { LastNamespaceCoverageAtUtc: not null, LastNamespaceCoverageGeneration: not null,
+                        NamespaceGapReason: null, UnresolvedThroughUsn: null } &&
+                    state.LastNamespaceCoverageAtUtc == state.LastReconciliationAtUtc &&
+                    state.LastNamespaceCoverageGeneration == state.NamespaceGeneration && (pending?.Namespace ?? 0) == 0 &&
+                    state.PolicyFingerprint == SqlRepositoryWorkRecovery.Policy(root),
+                NamespaceGapReason = state?.NamespaceGapReason,
+                EarlyReconciliationDueAtUtc = earlyDue,
+                NextWeeklyReconciliationAtUtc = SqlSourceIncrementalState.WeeklyAnchor(state, root)
+                    ?.AddSeconds(root.ReconciliationCadenceSeconds),
+                FileAccessIssueCount = (JsonSerializer.Deserialize<SourceEnumerationEvidence[]>(state?.DeferredEvidenceJson ?? "[]") ?? [])
+                    .Where(x => !x.NamespaceIncomplete && x.Kind == "permission" && x.RelativePath != ".")
+                    .Select(x => x.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase).Count()
             }
         };
     }

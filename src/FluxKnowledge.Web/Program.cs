@@ -11,6 +11,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using System.Text.Json;
 
+if (args.FirstOrDefault() == RecoveryIndexAuditCommand.DeploymentSwitch)
+{
+    Environment.ExitCode = await RecoveryIndexAuditCommand.ExecuteAsync(args[1..], Console.Out, Console.Error, deployment: true);
+    return;
+}
+
 const string OutlookConfigurationProjectionSwitch = "--project-outlook-capture-configuration";
 const string NativeGoLiveCompositionValidationSwitch = "--validate-native-go-live-composition";
 const string NativeGoLiveMigrationSwitch = "--apply-native-go-live-migrations";

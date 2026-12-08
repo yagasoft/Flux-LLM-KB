@@ -71,15 +71,17 @@ public sealed class RecoveryIndexReferenceAudit(string indexRoot)
         }
         string[] Children(string path) => Directory.EnumerateFileSystemEntries(path).Select(value => { Budget(value); return value; })
             .Order(StringComparer.Ordinal).ToArray();
-        JsonDocument? Metadata(string path)
+        JsonDocument? ReadMetadata(string path, out string digest)
         {
+            digest = "";
             Budget(path);
             try
             {
                 using var file = new FileStream(PhysicalFileIdentity.OpenReadNoFollow(path), FileAccess.Read);
                 if (file.Length is < 1 or > 8 * 1024 * 1024 || bytes + file.Length > 64 * 1024 * 1024) Refuse(path, "index-recovery-audit-budget");
                 bytes += file.Length;
-                inventory.Add(Relative(path) + "|" + file.Length + "|" + Convert.ToHexStringLower(SHA256.HashData(file)));
+                digest = Convert.ToHexStringLower(SHA256.HashData(file));
+                inventory.Add(Relative(path) + "|" + file.Length + "|" + digest);
                 file.Position = 0;
                 if (!path.EndsWith(".json", StringComparison.Ordinal)) return null;
                 var document = JsonDocument.Parse(file, new() { MaxDepth = 48 });
@@ -91,6 +93,7 @@ public sealed class RecoveryIndexReferenceAudit(string indexRoot)
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
             { Refuse(path, "index-recovery-metadata-invalid"); return null; }
         }
+        JsonDocument? Metadata(string path) => ReadMetadata(path, out _);
         string GenerationPath(string path, Guid id, string packet)
         {
             if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path),
@@ -98,17 +101,22 @@ public sealed class RecoveryIndexReferenceAudit(string indexRoot)
                 Refuse(packet, "index-recovery-reference-outside-layout");
             return Path.GetFullPath(path);
         }
-        void Payload(string path)
+        void Payload(string path, string? expectedRole = null)
         {
             DirectoryProof(path);
             // These directories are restored as application code, never as an ANN payload.
             // Only the packet's reference metadata can pin an external generation.
-            var role = Path.GetFileName(path).Contains("interactive-host", StringComparison.Ordinal) ? "OutlookHost" :
-                Path.GetFileName(path) is "operator" or "candidate-source-helper" ? "Cli" : "Web";
+            var role = expectedRole ?? (Path.GetFileName(path).Contains("interactive-host", StringComparison.Ordinal) ? "OutlookHost" :
+                Path.GetFileName(path) is "operator" or "candidate-source-helper" ? "Cli" : "Web");
             var entry = Path.Combine(path, "FluxKnowledge." + role + ".dll");
-            using var file = new FileStream(PhysicalFileIdentity.OpenReadNoFollow(entry), FileAccess.Read);
-            if (file.Length is < 1 or > 64 * 1024 * 1024) Refuse(entry, "index-recovery-payload-invalid");
-            inventory.Add(Relative(entry) + "|application-entry|" + PhysicalFileIdentity.Get(file.SafeFileHandle) + "|" + file.Length);
+            try
+            {
+                using var file = new FileStream(PhysicalFileIdentity.OpenReadNoFollow(entry), FileAccess.Read);
+                if (file.Length is < 1 or > 64 * 1024 * 1024) Refuse(entry, "index-recovery-payload-invalid");
+                inventory.Add(Relative(entry) + "|application-entry|" + PhysicalFileIdentity.Get(file.SafeFileHandle) + "|" + file.Length);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            { Refuse(entry, "index-recovery-payload-invalid"); }
         }
         string Rebuild(string path, JsonElement value)
         {
@@ -211,12 +219,53 @@ public sealed class RecoveryIndexReferenceAudit(string indexRoot)
                 }
             }
         }
+        void SourceLifecyclePacket(string path, string[] children)
+        {
+            var releaseId = Path.GetFileName(path);
+            if (!Regex.IsMatch(releaseId, @"^\d{8}T\d{6}Z-[0-9a-f]{12}$", RegexOptions.CultureInvariant)) Refuse(path);
+            var names = children.Select(child => Path.GetFileName(child)).ToHashSet(StringComparer.Ordinal);
+            foreach (var child in children)
+            {
+                var name = Path.GetFileName(child);
+                if (name is not ("Web" or "OutlookHost") && !RecoverySourceLifecycleMetadata.IsMetadata(name)) Refuse(child);
+            }
+            var planPath = Path.Combine(path, RecoverySourceLifecycleMetadata.Plan);
+            var statePath = Path.Combine(path, RecoverySourceLifecycleMetadata.State);
+            var proofPath = Path.Combine(path, RecoverySourceLifecycleMetadata.Proof);
+            if (!names.Contains(RecoverySourceLifecycleMetadata.State)) Refuse(statePath, "index-recovery-operation-unfinished");
+            using var plan = ReadMetadata(planPath, out var planDigest);
+            if (plan is null || !RecoverySourceLifecycleMetadata.ValidPlan(plan.RootElement))
+                Refuse(planPath, "index-recovery-reference-metadata-unsupported");
+            using var proof = ReadMetadata(proofPath, out var proofDigest);
+            using var state = Metadata(statePath);
+            var active = false;
+            if (state is null || !RecoverySourceLifecycleMetadata.ValidState(state.RootElement, releaseId, planDigest, proofDigest, out active))
+                Refuse(statePath, "index-recovery-operation-unfinished");
+            string? checkpointDigest = null;
+            if (names.Contains(RecoverySourceLifecycleMetadata.Checkpoints))
+            {
+                var checkpointPath = Path.Combine(path, RecoverySourceLifecycleMetadata.Checkpoints);
+                using var checkpoints = ReadMetadata(checkpointPath, out checkpointDigest);
+                if (checkpoints is null || !RecoverySourceLifecycleMetadata.ValidCheckpoints(checkpoints.RootElement, releaseId, planDigest))
+                    Refuse(checkpointPath, "index-recovery-reference-metadata-unsupported");
+            }
+            if (proof is null || !RecoverySourceLifecycleMetadata.ValidProof(proof.RootElement, releaseId, planDigest, checkpointDigest, active))
+                Refuse(proofPath, "index-recovery-reference-metadata-unsupported");
+            Payload(Path.Combine(path, "Web"), "Web");
+            Payload(Path.Combine(path, "OutlookHost"), "OutlookHost");
+        }
         void ApplicationPacket(string path)
         {
             if (!Regex.IsMatch(Path.GetFileName(path), @"^\d{8}T\d{6}Z-[0-9a-f]{12}(?:-hybrid|-hybridpatch|-repositoryrecovery)?$", RegexOptions.CultureInvariant)) Refuse(path);
             packets++; DirectoryProof(path);
+            var children = Children(path);
+            if (children.Any(child => RecoverySourceLifecycleMetadata.IsMetadata(Path.GetFileName(child))))
+            {
+                SourceLifecyclePacket(path, children);
+                return;
+            }
             string? rebuildHash = null;
-            foreach (var child in Children(path))
+            foreach (var child in children)
             {
                 var name = Path.GetFileName(child);
                 if (Payloads.Contains(name)) { Payload(child); continue; }

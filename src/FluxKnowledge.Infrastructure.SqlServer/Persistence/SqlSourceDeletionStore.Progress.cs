@@ -50,7 +50,10 @@ public sealed partial class SqlSourceDeletionStore
             operation.LeaseExpiresAtUtc is not { } expires || expires <= now)
             throw new SourceDeletionLeaseLostException();
         operation.LastCommittedLeaseId = operation.LeaseId;
-        operation.ResumePhase = nextState == 4 ? operation.Phase : null;
+        // Outside attention this nullable phase records a consumed automatic
+        // retry for the current unit. A non-progress wait must preserve it.
+        if (nextState == 4) operation.ResumePhase = operation.Phase;
+        else if (progressed) operation.ResumePhase = null;
         operation.State = nextState;
         operation.Phase = phase;
         operation.ReasonCode = reason;
@@ -147,8 +150,14 @@ public sealed partial class SqlSourceDeletionStore
     private static async ValueTask<T> WithSqlFailureAsync<T>(Func<ValueTask<T>> operation)
     {
         try { return await operation().ConfigureAwait(false); }
-        catch (SqlException exception) { throw SqlFailure(exception); }
-        catch (DbUpdateException exception) when (exception.InnerException is SqlException sql) { throw SqlFailure(sql); }
+        catch (Exception exception) when (ReadSqlException(exception) is { } sql) { throw SqlFailure(sql, exception); }
+    }
+
+    private static SqlException? ReadSqlException(Exception exception)
+    {
+        while (exception is DbUpdateException or RetryLimitExceededException && exception.InnerException is { } inner)
+            exception = inner;
+        return exception as SqlException;
     }
 
     private static async Task<bool> HasForeignBatchTaskAsync(FluxKnowledgeDbContext context,
@@ -176,12 +185,11 @@ public sealed partial class SqlSourceDeletionStore
         return result.Single();
     }
 
-    private static SourceDeletionFailureException SqlFailure(SqlException exception) => new(exception.Number switch
-    {
-        -2 => "source-delete-sql-timeout",
-        1205 => "source-delete-sql-deadlock",
-        _ => "source-delete-sql-failed"
-    }, exception);
+    private static SourceDeletionFailureException SqlFailure(SqlException exception, Exception wrapper) => new(
+        exception.Errors.Cast<SqlError>().All(error => SourceDeletionFailureException.GetTransientSqlReason(error.Number) is not null)
+            ? SourceDeletionFailureException.GetTransientSqlReason(exception.Number) ?? "source-delete-sql-failed"
+            : "source-delete-sql-failed",
+        wrapper);
 
     private sealed class SourceDeletionLeaseLostException : Exception;
 }

@@ -96,8 +96,11 @@ public static class SqlPipelineActivityQuery
                 AND dispatch.Stage = j.Stage AND dispatch.Operation COLLATE Latin1_General_100_BIN2 = j.Operation COLLATE Latin1_General_100_BIN2
                 AND dispatch.DispatchedAtUtc IS NULL) THEN 1 ELSE 0 END AS bit) AS HasPendingDispatch,
               CAST(CASE WHEN j.DueAtUtc <= @nowUtc THEN 1 ELSE 0 END AS bit) AS IsDue,
-              CASE WHEN j.Reason = N'source-removed' AND removal.Id IS NULL
-                   AND ({{HistoricalBindingFor(activeRebuildJob)}}) THEN N'source-revision-withdrawn' ELSE j.Reason END AS Reason,
+              CASE WHEN j.Operation = N'{{FluxKnowledge.Application.Workers.PipelineOperations.ExtractVisio}}'
+                    AND j.ErrorDetails = N'{{VisioScheduledClaimFence.PrivateInputProofRequired}}'
+                    AND (j.LeaseExpiresAtUtc IS NULL OR j.LeaseExpiresAtUtc <= @nowUtc) THEN N'visio-cleanup-unproven'
+                   WHEN j.Reason = N'source-removed' AND removal.Id IS NULL
+                    AND ({{HistoricalBindingFor(activeRebuildJob)}}) THEN N'source-revision-withdrawn' ELSE j.Reason END AS Reason,
               COALESCE((SELECT MAX(attempt.StartedAtUtc) FROM JobAttempts attempt WHERE attempt.JobId = j.Id),
                 p.RegisteredAtUtc) AS RecordedAtUtc
             FROM Jobs j

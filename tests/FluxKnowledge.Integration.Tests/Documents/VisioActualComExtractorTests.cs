@@ -15,6 +15,113 @@ namespace FluxKnowledge.Integration.Tests.Documents;
 [Collection("interactive-visio")]
 public sealed class VisioActualComExtractorTests
 {
+    [Theory]
+    [InlineData(1, 500, true, 150)] // SERVERCALL_REJECTED
+    [InlineData(2, 500, true, 150)] // SERVERCALL_RETRYLATER
+    [InlineData(1, 3000, true, -1)]
+    [InlineData(2, 0, false, -1)]
+    [InlineData(0, 0, true, -1)]
+    public void Sta_message_filter_retries_only_rejected_calls_within_its_budget(uint rejection, uint elapsedMilliseconds,
+        bool canRetry, int expectedDelay) =>
+        Assert.Equal(expectedDelay, VisioComMessageFilter.RetryDelayForRejectedCall(elapsedMilliseconds, rejection, canRetry));
+
+    [Theory]
+    [InlineData(unchecked((int)0x80010001))] // RPC_E_CALL_REJECTED
+    [InlineData(unchecked((int)0x8001010A))] // RPC_E_SERVERCALL_RETRYLATER
+    public void Starting_Visio_retry_is_limited_to_the_ownership_property_and_preserves_persistent_hresult(int hresult)
+    {
+        var attempts = 0;
+        var handle = VisioDocumentExtractor.ReadWindowHandleWithStartupRetry(() =>
+        {
+            if (++attempts == 1) throw new COMException("Visio is starting", hresult);
+            return 42;
+        }, TimeSpan.FromSeconds(2), CancellationToken.None);
+        Assert.Equal(42, handle);
+        Assert.Equal(2, attempts);
+
+        var rejected = Assert.Throws<RetainedProcessorException>(() => VisioDocumentExtractor.ReadWindowHandleWithStartupRetry(
+            () => throw new COMException("Visio kept rejecting the call", hresult), TimeSpan.FromMilliseconds(200), CancellationToken.None));
+        Assert.Equal("visio-native-window-busy", rejected.OutcomeCode);
+        Assert.Equal(hresult, Assert.IsType<COMException>(rejected.InnerException).HResult);
+
+        var denied = new COMException("Access is denied", unchecked((int)0x80070005));
+        Assert.Same(denied, Assert.Throws<COMException>(() => VisioDocumentExtractor.ReadWindowHandleWithStartupRetry(
+            () => throw denied, TimeSpan.FromSeconds(2), CancellationToken.None)));
+    }
+
+    [Fact]
+    public void Early_refusal_requires_no_native_cleanup_before_activation_attempt()
+    {
+        var reason = new RetainedProcessorException("visio-existing-session-refused");
+        VisioDocumentExtractor.CompleteNativeCleanup(false, null, null, null, reason);
+    }
+
+    [Fact]
+    public void Failed_graceful_quit_does_not_override_owned_exit_and_private_input_cleanup()
+    {
+        var scratchDeleted = false;
+        VisioDocumentExtractor.CompleteNativeCleanup(true,
+            () => throw new COMException("Server disconnected"), () => true, () => scratchDeleted = true, null);
+        Assert.True(scratchDeleted);
+    }
+
+    [Fact]
+    public void Graceful_document_close_refusal_preserves_extraction_after_owned_cleanup()
+    {
+        var quit = false;
+        var scratchDeleted = false;
+        VisioDocumentExtractor.CompleteNativeCleanup(true, () => quit = true, () => true, () => scratchDeleted = true,
+            null, closeDocument: () => throw new COMException("Visio rejected the Saved setter", unchecked((int)0x80010001)));
+        Assert.True(quit);
+        Assert.True(scratchDeleted);
+    }
+
+    [Fact]
+    public void Native_private_input_cleanup_retries_only_file_sharing_violation()
+    {
+        var attempts = 0;
+        var sharingViolation = new IOException("Synthetic sharing violation", new System.ComponentModel.Win32Exception(32));
+        VisioDocumentExtractor.DeletePrivateInputWithSharingRetry(() =>
+        {
+            if (++attempts == 1) throw sharingViolation;
+        }, TimeSpan.FromSeconds(2));
+        Assert.Equal(2, attempts);
+
+        var denied = new IOException("Synthetic access denied", new System.ComponentModel.Win32Exception(5));
+        Assert.Same(denied, Assert.Throws<IOException>(() => VisioDocumentExtractor.DeletePrivateInputWithSharingRetry(
+            () => throw denied, TimeSpan.FromSeconds(2))));
+        Assert.Same(sharingViolation, Assert.Throws<IOException>(() => VisioDocumentExtractor.DeletePrivateInputWithSharingRetry(
+            () => throw sharingViolation, TimeSpan.Zero)));
+    }
+
+    [Fact]
+    public void Cleanup_refusal_preserves_an_unproven_ownership_failure()
+    {
+        var reason = new RetainedProcessorException("visio-native-process-attach-failed",
+            innerException: new System.ComponentModel.Win32Exception(5));
+        var failure = Assert.Throws<RetainedProcessorException>(() =>
+            VisioDocumentExtractor.CompleteNativeCleanup(true, null, null, null, reason));
+        Assert.Equal("visio-cleanup-unproven", failure.OutcomeCode);
+        Assert.Same(reason, failure.InnerException);
+    }
+
+    [Theory]
+    [InlineData(false, "visio-native-exit-unconfirmed")]
+    [InlineData(true, "visio-private-input-cleanup-failed")]
+    public void Cleanup_refusal_distinguishes_owned_exit_from_private_input_deletion(bool exited, string reason)
+    {
+        var deleteAttempted = false;
+        var failure = Assert.Throws<RetainedProcessorException>(() => VisioDocumentExtractor.CompleteNativeCleanup(true,
+            null, () => exited, () =>
+            {
+                deleteAttempted = true;
+                throw new IOException("Scratch cleanup failed");
+            }, null));
+        Assert.Equal("visio-cleanup-unproven", failure.OutcomeCode);
+        Assert.Equal(reason, Assert.IsType<RetainedProcessorException>(failure.InnerException).OutcomeCode);
+        Assert.Equal(exited, deleteAttempted);
+    }
+
     [Fact]
     public void Non_endpoint_connection_cells_are_inert()
     {
@@ -112,9 +219,12 @@ public sealed class VisioActualComExtractorTests
             dynamic? document = null;
             try
             {
+                using var messageFilter = VisioComMessageFilter.Register(stop.Token);
                 var type = Type.GetTypeFromProgID("Visio.InvisibleApp") ?? throw new InvalidOperationException("Visio.InvisibleApp is unavailable.");
                 application = Activator.CreateInstance(type) ?? throw new InvalidOperationException("Visio activation failed.");
-                var processId = VisioDocumentExtractor.GetWindowsProcessIdFromWindowHandle(Convert.ToInt32(application.WindowHandle32));
+                var windowHandle = VisioDocumentExtractor.ReadWindowHandleWithStartupRetry(
+                    () => Convert.ToInt32(application.WindowHandle32), TimeSpan.FromSeconds(15), stop.Token);
+                var processId = VisioDocumentExtractor.GetWindowsProcessIdFromWindowHandle(windowHandle);
                 var process = Process.GetProcessById(processId);
                 Assert.Equal(Process.GetCurrentProcess().SessionId, process.SessionId);
                 lifetime = OwnedVisioLifetime.Attach(process);
@@ -167,13 +277,15 @@ public sealed class VisioActualComExtractorTests
                 document.Close();
                 Release(document);
                 document = null;
-                application.Quit();
-                Release(application);
-                application = null;
-                if (!WaitForVisioExit(TimeSpan.FromSeconds(15)))
+                VisioDocumentExtractor.CompleteNativeCleanup(true, () =>
                 {
-                    throw new InvalidOperationException("Generated public Visio fixture did not exit.");
-                }
+                    try { application.Quit(); }
+                    finally
+                    {
+                        Release(application);
+                        application = null;
+                    }
+                }, () => lifetime.CloseAndConfirmExit(TimeSpan.FromSeconds(15)), null, null);
                 completion.TrySetResult();
             }
             catch (Exception exception)
@@ -222,22 +334,4 @@ public sealed class VisioActualComExtractorTests
         finally { foreach (var process in processes) process.Dispose(); }
     }
 
-    private static bool WaitForVisioExit(TimeSpan timeout)
-    {
-        var deadline = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
-        while (Stopwatch.GetTimestamp() < deadline)
-        {
-            var processes = Process.GetProcessesByName("VISIO");
-            try
-            {
-                if (processes.Length == 0) return true;
-            }
-            finally
-            {
-                foreach (var process in processes) process.Dispose();
-            }
-            Thread.Sleep(50);
-        }
-        return false;
-    }
 }

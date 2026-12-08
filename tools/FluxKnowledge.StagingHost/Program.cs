@@ -4,8 +4,11 @@ using FluxKnowledge.Infrastructure.SqlServer.Visibility;
 using FluxKnowledge.Infrastructure.SqlServer.Configuration;
 using FluxKnowledge.Infrastructure.SqlServer.Provisioning;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Application.Operations;
 using FluxKnowledge.Application.Gpu;
+using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Integrations.Windows;
+using FluxKnowledge.Integrations.Files;
 using FluxKnowledge.Web;
 using FluxKnowledge.Web.Components;
 using FluxKnowledge.Web.Components.Status;
@@ -40,7 +43,16 @@ if((indexingTrial || fixtureCleanup) && (!Guid.TryParse(Console.ReadLine(),out c
     throw new InvalidOperationException("Private indexing requires its bound controller nonce.");
 var settings = StagingHostSettings.Load(args[1]);
 var journalIis = mode == StagingHostMode.JournalIis;
+var directJournalIis = mode == StagingHostMode.DirectJournalIis;
+var heldDirectTransportProof = directJournalIis && settings.SourceJournalEnabled;
+var pairedIis = journalIis || directJournalIis;
 if (journalIis) settings.BindJournalIis();
+if (directJournalIis && (settings.CpuSemantic || settings.DashboardReadBenchmark ||
+    settings.SourceJournalVolumes.Count != (heldDirectTransportProof ? 1 : 0) ||
+    settings.SourceJournalSealingEnabled || settings.Origin.Port != 5184))
+    throw new InvalidOperationException("The direct journal IIS trial requires model-free staging on port 5184 and an isolated volume for held transport proof.");
+if (heldDirectTransportProof && !new FileDeploymentValidationHold(settings.Layout).IsHeld)
+    throw new InvalidOperationException("Direct transport proof requires the staging deployment hold.");
 settings.ValidateBeforeStart();
 if ((candidateQuality || payloadReadiness || indexingTrial || fixtureCleanup) && (!settings.CpuSemantic || !settings.DashboardReadBenchmark))
     throw new ArgumentException("Candidate quality requires isolated CPU semantic staging with application writers disabled.");
@@ -115,14 +127,14 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 builder.Configuration.Sources.Clear();
 builder.Configuration.AddConfiguration(settings.Configuration);
-var listenPort = journalIis
+var listenPort = pairedIis
     ? StagingHostArguments.RequireJournalIisPort(Environment.GetEnvironmentVariable("ASPNETCORE_TOKEN"),
         Environment.GetEnvironmentVariable("ASPNETCORE_PORT"), Environment.GetEnvironmentVariable("ASPNETCORE_APPL_PATH"), settings.Origin.Port)
     : settings.Origin.Port;
 builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, listenPort));
 const string pairedPeerHeader = "X-Flux-Staging-Iis-Peer";
 const string pairedSchemeHeader = "X-Flux-Staging-Iis-Scheme";
-if (journalIis)
+if (pairedIis)
 {
     // IIS integration adds these bookkeeping headers after validating its pairing token.
     // Keep external forwarding headers visible to the strict dashboard gate.
@@ -132,7 +144,17 @@ if (journalIis)
         options.OriginalProtoHeaderName = pairedSchemeHeader;
     });
 }
+var hostInfrastructure = builder.Services.Where(service => service.ServiceType == typeof(IHostedService)).ToHashSet();
+if (heldDirectTransportProof)
+{
+    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+    builder.Services.AddSingleton(StagingIisJournalProbe.CreateConfiguredReader(settings.Layout, settings.SourceJournalVolumes[0]));
+}
 WebHostComposition.AddStagingFluxKnowledgeServices(builder.Services, settings);
+if (heldDirectTransportProof)
+    foreach (var service in builder.Services.Where(service => service.ServiceType == typeof(IHostedService) &&
+                 !hostInfrastructure.Contains(service)).ToArray())
+        builder.Services.Remove(service);
 // Index ownership also needs the current process identity in model-free staging.
 builder.Services.TryAddSingleton<IGpuInteractiveOwnerProbe, WindowsInteractiveGpuOwnerProbe>();
 if (fixtureCleanup) StagingNormalGpuComposition.AddCleanupProfile(builder.Services);
@@ -163,6 +185,22 @@ builder.Services.AddScoped<NativeV1McpTools>();
 if (normalRuntime) builder.Services.AddMcpServer().WithHttpTransport(options => options.Stateless = true).WithTools<StagingSearchMcpTools>();
 else builder.Services.AddMcpServer().WithHttpTransport(options => options.Stateless = true).WithTools<NativeV1McpTools>();
 var app = builder.Build();
+if (directJournalIis)
+{
+    await using var database = await app.Services.GetRequiredService<IDbContextFactory<FluxKnowledgeDbContext>>()
+        .CreateDbContextAsync(startupDeadline.Token);
+    var sourceRoots = await database.SourceRootConfigurations.AsNoTracking().Select(root => root.CanonicalPath)
+        .ToArrayAsync(startupDeadline.Token);
+    var sourcePrefix = settings.SourcesRoot + Path.DirectorySeparatorChar;
+    var storage = new LiveRootStorageSafety(settings.Layout, FileSystemLiveRootPathInspector.Instance);
+    foreach (var sourceRoot in sourceRoots)
+    {
+        if (!Path.IsPathFullyQualified(sourceRoot) ||
+            !Path.GetFullPath(sourceRoot).StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The staged database has a source outside the isolated Sources directory.");
+        storage.ValidateBeforeIo(sourceRoot);
+    }
+}
 if (normalRuntime)
 {
     var capture=app.Services.GetRequiredService<StagingSearchPhaseCapture>();
@@ -210,7 +248,7 @@ if(indexingTrial)
 app.UseNativeRequestResources();
 app.Use(async (context, next) =>
 {
-    if (journalIis)
+    if (pairedIis)
     {
         var peer = context.Request.Headers[pairedPeerHeader];
         var scheme = context.Request.Headers[pairedSchemeHeader];
@@ -316,6 +354,19 @@ if(indexingTrial)
     app.MapPost("/staging/indexing/stop",async(StagingRootedIndexFixture fixture)=>Results.Ok(await fixture.StopBacklogAsync()));
 }
 if (sourceDiagnostics is not null) app.MapGet("/staging/source-diagnostics", sourceDiagnostics.Read);
+if (directJournalIis)
+    app.MapGet("/staging/iis-worker", () =>
+    {
+        if (!OperatingSystem.IsWindows()) return Results.NotFound();
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var principal = new System.Security.Principal.WindowsPrincipal(identity);
+        return Results.Ok(new { sid = identity.User?.Value, administrator = principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator),
+            processId = Environment.ProcessId, journalEnabled = settings.SourceJournalEnabled });
+    });
+if (directJournalIis)
+    app.MapGet("/staging/iis-journal", async (CancellationToken token) => OperatingSystem.IsWindows()
+        ? await StagingIisJournalProbe.ReadAsync(settings.Layout, token)
+        : Results.NotFound());
 app.MapGet("/staging", async (ISqlServerReadinessValidator validator, SqlServerOptions options, CancellationToken ct) =>
 {
     var readiness = await validator.ValidateAsync(options, ct);

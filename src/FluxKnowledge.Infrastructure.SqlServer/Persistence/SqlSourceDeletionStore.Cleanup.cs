@@ -1,5 +1,6 @@
 using System.Data;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence.Configurations;
 using Microsoft.EntityFrameworkCore;
@@ -150,8 +151,12 @@ public sealed partial class SqlSourceDeletionStore
                     await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
                     var operation = await ReadOperationForUpdateAsync(context, workItem.OperationId, cancellationToken).ConfigureAwait(false);
                     if (operation is null || !OwnsActiveLease(operation, workItem, timeProvider.GetUtcNow())) return;
-                    await CommitUnitAsync(context, transaction, operation, attention ? "attention" : operation.Phase, cancellationToken,
-                        reasonCode, progressed: false, nextState: attention ? 4 : 0, continueImmediately: false).ConfigureAwait(false);
+                    var retry = attention && SourceDeletionFailureException.IsTransientSqlReason(reasonCode) &&
+                        operation.ResumePhase is null;
+                    if (retry) operation.ResumePhase = operation.Phase;
+                    var needsAttention = attention && !retry;
+                    await CommitUnitAsync(context, transaction, operation, needsAttention ? "attention" : operation.Phase, cancellationToken,
+                        reasonCode, progressed: false, nextState: needsAttention ? 4 : 0, continueImmediately: false).ConfigureAwait(false);
                 }).ConfigureAwait(false);
                 return true;
             }).ConfigureAwait(false);

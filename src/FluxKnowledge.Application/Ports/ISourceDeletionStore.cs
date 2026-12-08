@@ -28,6 +28,7 @@ public interface ISourceDeletionStore
         SourceDeletionFileResult result,
         CancellationToken cancellationToken);
 
+    /// <summary>Records an exact leased-unit failure. A recognised transient may be requeued with a bounded retry.</summary>
     ValueTask FailAsync(SourceDeletionWorkItem workItem, string reasonCode, CancellationToken cancellationToken);
 
     ValueTask DeferAsync(SourceDeletionWorkItem workItem, string reasonCode, CancellationToken cancellationToken);

@@ -1,6 +1,7 @@
 using FluxKnowledge.Application.Contracts;
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Application.Gpu;
+using FluxKnowledge.Application.Indexing;
 using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Application.Workers;
 using FluxKnowledge.Domain.Gpu;
@@ -71,7 +72,8 @@ public sealed partial class SqlSourceWorkRecovery(IDbContextFactory<FluxKnowledg
     ISourceRemovalReconciler removals, ISourceObservationReader observations, TimeProvider clock,
     ISourceWorkRetirement? retirement = null, Guid? targetRootId = null,
     SqlSourceWorkRecoveryProgress? recoveryProgress = null, IGpuSchedulerWakeSignal? schedulerWake = null,
-    IOutboxWakeSignal? outboxWake = null, IStatusEventPublisher? statusEvents = null) : ISourceWorkRecovery
+    IOutboxWakeSignal? outboxWake = null, IStatusEventPublisher? statusEvents = null, EmbeddingGpuRuntime? embeddingRuntime = null,
+    PassageBuilder? passageBuilder = null) : ISourceWorkRecovery
 {
     private readonly SqlSourceWorkRecoveryProgress _progress = recoveryProgress ?? new();
 
@@ -126,7 +128,7 @@ public sealed partial class SqlSourceWorkRecovery(IDbContextFactory<FluxKnowledg
         // A standalone admission check owns only the exact command it serves.
         if (targetRootId is null)
         {
-            await ResumeRediscoveredExtractionAsync(cancellationToken).ConfigureAwait(false);
+            await ResumeRediscoveredWorkAsync(cancellationToken).ConfigureAwait(false);
             if (await _progress.DeletedFileJobs.AdvanceAsync(factory, observations, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false) > 0 &&
                 statusEvents is not null)
                 await statusEvents.PublishAsync(new StatusChanged(null, "sources", clock.GetUtcNow()), CancellationToken.None).ConfigureAwait(false);

@@ -34,6 +34,17 @@ public sealed class PipelineActivityClassifierTests
             new(PublicJobState.WorkerProcessing)).State);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Visio_cleanup_hold_is_attention_even_with_a_worker_lease(bool hasWorkerLease)
+    {
+        var actual = PipelineActivityClassifier.Classify(new(PublicJobState.WorkerProcessing,
+            HasWorkerLease: hasWorkerLease, Reason: "visio-cleanup-unproven"));
+        Assert.Equal(PipelineWorkState.Attention, actual.State);
+        Assert.Equal("Visio extraction is held while cleanup is verified.", actual.Reason);
+    }
+
     [Fact]
     public void Gpu_processing_label_with_no_owned_task_is_attention_not_running()
     {

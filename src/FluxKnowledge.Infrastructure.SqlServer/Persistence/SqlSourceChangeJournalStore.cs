@@ -14,6 +14,12 @@ namespace FluxKnowledge.Infrastructure.SqlServer.Persistence;
 public sealed partial class SqlSourceChangeJournalStore(IDbContextFactory<FluxKnowledgeDbContext> factory, TimeProvider time,
     ISourceObservationReader? observations = null) : ISourceChangeJournalStore
 {
+    private const uint FileCreate = 0x00000100;
+    private const uint FileDelete = 0x00000200;
+    private const uint HardLinkChange = 0x00010000;
+    private const uint ReparsePointChange = 0x00100000;
+    private const uint MembershipReasons = FileCreate | FileDelete | RenameOldName | RenameNewName | HardLinkChange;
+
     private readonly string _owner = $"journal:{Guid.NewGuid():N}";
 
     public ValueTask<JournalReadClaim?> ClaimAsync(DateTimeOffset now, CancellationToken ct) => ClaimCoreAsync(null, now, false, ct);
@@ -134,6 +140,7 @@ public sealed partial class SqlSourceChangeJournalStore(IDbContextFactory<FluxKn
                 var owned = entries.Where(x => x.SourceRootId == root.Id).ToArray();
                 var targets = new Dictionary<string, (long Reasons, bool Subtree, long First, long Last, long Content)>(StringComparer.OrdinalIgnoreCase);
                 var namespaceChanged = false;
+                var unresolvedSubtreeMove = false;
                 if (page.Changes.Any(change => (change.Reason & AncestorAuthorityReasons) != 0 &&
                         owned.Any(entry => entry.IsAncestor && entry.FileId == change.FileId)) &&
                     !await CanKeepAncestorCoverageAsync(db, root, state, page, coverage, ct).ConfigureAwait(false))
@@ -155,22 +162,40 @@ public sealed partial class SqlSourceChangeJournalStore(IDbContextFactory<FluxKn
                         { alias.IsSealed = false; }
                     }
                     foreach (var alias in aliases.Where(x => !x.IsAncestor)) Add(alias.RelativePath, change, alias.IsDirectory);
-                    var parent = owned.FirstOrDefault(x => x.FileId == change.ParentId && x.IsDirectory && !x.IsAncestor);
+                    var parent = owned.FirstOrDefault(x => x.FileId == change.ParentId && x.IsDirectory && !x.IsAncestor &&
+                        x.BaselineEpoch == state.BaselineEpoch);
                     if (parent is not null)
                         Add(parent.RelativePath == "." ? change.Name : Path.Combine(parent.RelativePath, change.Name), change, change.IsDirectory);
                     else if (change.ParentPath is { } parentPath && IsWithin(root.CanonicalPath, parentPath))
                         Add(Path.GetRelativePath(root.CanonicalPath, Path.Combine(parentPath, change.Name)), change, change.IsDirectory);
-                    else if (aliases.Length == 0 && !state.NamespaceComplete && change.ParentPath is null)
+                    else if (change.ParentPath is null && change.IsDirectory && (change.Reason & RenameNewName) != 0 &&
+                        root.Recursive && aliases.Any(x => !x.IsAncestor && x.IsDirectory && x.RelativePath != "." &&
+                            x.BaselineEpoch == state.BaselineEpoch))
+                    {
+                        // A known in-root directory moved, but neither its destination parent
+                        // identity nor path could be resolved. Its old path can only prove absence.
+                        unresolvedSubtreeMove = true;
+                    }
+                    else if (aliases.Length == 0 && change.ParentPath is null && IsNamespaceEvidence(change) && state.Mode == "JournalPartial" &&
+                        !state.NamespaceComplete && !SqlSourceIncrementalState.RequiresBaseline(state))
                     {
                         // The volume can contain unrelated, no-longer-resolvable parents.
-                        // Keep the gap evidence for the weekly metadata backstop, without
-                        // letting unrelated records repeatedly invalidate this root's walk.
-                        state.UnresolvedThroughUsn = page.Next.NextUsn;
+                        // Coalesce this evidence for an already-partial root. A fresh baseline
+                        // still depends on attributable changes and its own enumeration evidence.
+                        if (state.UnresolvedThroughUsn is null || state.UnresolvedThroughUsn < page.Next.NextUsn)
+                            state.UnresolvedThroughUsn = page.Next.NextUsn;
                     }
                 }
-                if (namespaceChanged)
+                if (unresolvedSubtreeMove)
+                {
+                    SqlSourceIncrementalState.ObserveNamespaceGap(state, "journal-subtree-destination-unresolved", page.Next.NextUsn);
+                    SqlSourceIncrementalState.ScheduleEarlyReconciliation(state, root, time.GetUtcNow());
+                }
+                else if (namespaceChanged)
                 {
                     state.NamespaceComplete = false; state.NamespaceGeneration++;
+                    if (state.NamespaceGapReason is null or SqlSourceIncrementalState.UnattributedNamespaceGap)
+                        state.NamespaceGapReason = "journal-subtree-changed";
                     if (state.Mode == "Journal") state.Mode = "JournalPartial";
                 }
                 if (targets.Count > 0)
@@ -196,7 +221,7 @@ public sealed partial class SqlSourceChangeJournalStore(IDbContextFactory<FluxKn
                         row.FirstObservedAtUtc ??= time.GetUtcNow();
                         if ((row.ReasonFlags & SourcePendingReasons.NamespaceMetadata) != 0 && (row.ReasonFlags & uint.MaxValue) == 0)
                         {
-                            var backstop = (state.LastReconciliationAtUtc ?? row.FirstObservedAtUtc.Value).AddSeconds(root.ReconciliationCadenceSeconds);
+                            var backstop = (SqlSourceIncrementalState.WeeklyAnchor(state, root) ?? row.FirstObservedAtUtc.Value).AddSeconds(root.ReconciliationCadenceSeconds);
                             if (backstop < time.GetUtcNow()) backstop = time.GetUtcNow();
                             if (row.NotBeforeUtc is null || row.NotBeforeUtc > backstop) row.NotBeforeUtc = backstop;
                         }
@@ -246,6 +271,9 @@ public sealed partial class SqlSourceChangeJournalStore(IDbContextFactory<FluxKn
             if (claimExpiresAt <= time.GetUtcNow()) throw new InvalidOperationException("SourceJournalClaimStale");
         });
     }
+
+    private static bool IsNamespaceEvidence(JournalChange change) => (change.Reason & MembershipReasons) != 0 ||
+        change.IsDirectory && (change.Reason & ReparsePointChange) != 0;
 
     public async ValueTask MarkUnavailableAsync(JournalReadClaim claim, DateTimeOffset retryAt, CancellationToken ct)
         => await MarkUnavailableAsync(claim, retryAt, "journal-unavailable", ct).ConfigureAwait(false);

@@ -1,5 +1,6 @@
 using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Application.Documents;
+using FluxKnowledge.Application.Workers;
 using FluxKnowledge.Domain.Jobs;
 using FluxKnowledge.Domain.Pipeline;
 using FluxKnowledge.Domain.Sources;
@@ -38,7 +39,8 @@ public static class SqlCurrentSourceActivities
 
     public static IQueryable<SourceActivityEntity> Query(FluxKnowledgeDbContext context)
     {
-        var resolvedDocumentFailures = ResolvedDocumentRecoveryPredecessors(context);
+        var documentRecoveries = ReadDocumentRecoveryResolutions(context);
+        var manualOrigins = ReadManualOrigins(context);
         return context.SourceActivities.AsNoTracking()
         .Where(activity => activity.State != (int)FluxKnowledge.Domain.Sources.SourceActivityState.CancelledSuperseded || activity.Reason != RetainedDefaultPolicy.RelationshipKind)
         .Where(activity => !context.SourceActivityRelations.Any(relation =>
@@ -54,10 +56,15 @@ public static class SqlCurrentSourceActivities
                  successor.ProcessorVersion == ZipArchiveRetainedProcessor.Capability.ProcessorVersion && successor.DescriptorFingerprint == ZipArchiveRetainedProcessor.Capability.ProcessorFingerprint ||
                  successor.ProcessorVersion == TarArchiveRetainedProcessor.Capability.ProcessorVersion && successor.DescriptorFingerprint == TarArchiveRetainedProcessor.Capability.ProcessorFingerprint ||
                  successor.ProcessorVersion == RetainedCsharpCodeProcessor.ProcessorVersion && successor.DescriptorFingerprint == RetainedCsharpCodeProcessor.Capability.ProcessorFingerprint))))
-        .Where(activity => !resolvedDocumentFailures.Contains(activity.Id));
+        .Where(activity => !documentRecoveries.Any(proof => proof.PredecessorActivityId == activity.Id ||
+            (activity.State == (int)SourceActivityState.FailedTerminal &&
+             manualOrigins.Any(origin => origin.RecoveryActivityId == proof.RecoveryActivityId && origin.FailedActivityId == activity.Id))));
     }
 
     internal static IQueryable<Guid> ResolvedDocumentRecoveryPredecessors(FluxKnowledgeDbContext context) =>
+        ReadDocumentRecoveryResolutions(context).Select(proof => proof.PredecessorActivityId);
+
+    private static IQueryable<DocumentRecoveryResolution> ReadDocumentRecoveryResolutions(FluxKnowledgeDbContext context) =>
         from relation in context.SourceActivityRelations.AsNoTracking()
         join prior in context.SourceActivities on relation.PredecessorActivityId equals prior.Id
         join successor in context.SourceActivities on relation.SuccessorActivityId equals successor.Id
@@ -91,5 +98,49 @@ public static class SqlCurrentSourceActivities
             context.Jobs.Where(job => job.PipelineRecordId == record.Id && job.SourceRevision == record.Revision &&
                 job.PublicState == (int)PublicJobState.Completed && job.Stage >= (int)PipelineStage.Extract && job.Stage <= (int)PipelineStage.Publish)
                 .Select(job => job.Stage).Distinct().Count() == 5
-        select prior.Id;
+        select new DocumentRecoveryResolution { PredecessorActivityId = prior.Id, RecoveryActivityId = ownerActivity.Id };
+
+    private static IQueryable<ManualOrigin> ReadManualOrigins(FluxKnowledgeDbContext context) =>
+        context.Database.SqlQueryRaw<ManualOrigin>(ReadManualOriginsSql);
+
+    // The guarded recovery binding carries the single original manual
+    // failure through any number of source returns. Re-check its actual
+    // first relation and unchanged owner before dropping the current issue.
+    private static readonly string ReadManualOriginsSql = $$"""
+            SELECT recovery.Id AS RecoveryActivityId, failed.Id AS FailedActivityId
+            FROM dbo.SourceActivities recovery
+            CROSS APPLY (VALUES(CASE WHEN ISJSON(recovery.AttemptEvidenceJson) = 1 THEN recovery.AttemptEvidenceJson ELSE N'[]' END)) proof(Json)
+            JOIN dbo.SourceActivities failed ON failed.Id = TRY_CONVERT(uniqueidentifier, JSON_VALUE(proof.Json, '$.binding.manualAncestor.failedActivityId'))
+            JOIN dbo.SourceActivityRelations firstEdge ON firstEdge.PredecessorActivityId = failed.Id AND
+                firstEdge.SuccessorActivityId = TRY_CONVERT(uniqueidentifier, JSON_VALUE(proof.Json, '$.binding.manualAncestor.firstSuccessorActivityId'))
+            JOIN dbo.SourceActivities firstChild ON firstChild.Id = firstEdge.SuccessorActivityId
+            JOIN dbo.SourceRevisions firstInput ON firstInput.Id = firstChild.SourceRevisionId
+            JOIN dbo.SourceRevisions failedInput ON failedInput.Id = failed.SourceRevisionId
+            JOIN dbo.Jobs failedJob ON failedJob.Id = TRY_CONVERT(uniqueidentifier, JSON_VALUE(proof.Json, '$.binding.manualAncestor.failedJobId'))
+            WHERE JSON_VALUE(proof.Json, '$.binding.failureReason') = N'source-removed'
+              AND firstEdge.RelationshipKind = N'{{DocumentProcessingInput.DocumentRecoveryChildRelationship}}'
+              AND firstEdge.ReasonCode = N'{{DocumentProcessingInput.DocumentRecoveryVersion}}'
+              AND failed.State = {{(int)SourceActivityState.FailedTerminal}}
+              AND failed.Reason = JSON_VALUE(proof.Json, '$.binding.manualAncestor.failureReason')
+              AND failedJob.Reason = failed.Reason AND failedJob.PublicState = {{(int)PublicJobState.Failed}}
+              AND failedJob.Stage = {{(int)PipelineStage.Extract}} AND failedJob.Operation = N'{{PipelineOperations.ExtractDocument}}'
+              AND failedJob.PipelineRecordId = failed.ResultingPipelineRecordId AND failedJob.SourceRevision = failed.ResultingPipelineRecordRevision
+              AND firstChild.State = {{(int)SourceActivityState.CancelledSuperseded}} AND firstChild.Reason = N'source-removed'
+              AND firstInput.OriginKind = 2 AND failedInput.OriginKind = 2 AND firstInput.SourceRootId = failedInput.SourceRootId
+              AND firstInput.ParentSourceRevisionId = recovery.SourceRevisionId AND failedInput.ParentSourceRevisionId = recovery.SourceRevisionId
+              AND failedInput.ContentSha256 COLLATE {{SchemaConfiguration.SchedulerFenceCollation}} = recovery.InputFingerprint
+              AND firstInput.ContentSha256 COLLATE {{SchemaConfiguration.SchedulerFenceCollation}} = recovery.InputFingerprint
+            """;
+
+    private sealed class DocumentRecoveryResolution
+    {
+        public Guid PredecessorActivityId { get; init; }
+        public Guid RecoveryActivityId { get; init; }
+    }
+
+    private sealed class ManualOrigin
+    {
+        public Guid RecoveryActivityId { get; init; }
+        public Guid FailedActivityId { get; init; }
+    }
 }

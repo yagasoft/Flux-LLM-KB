@@ -762,7 +762,7 @@ public sealed class OoxmlReplayIntegrationTests(NativeSqlServerFixture fixture) 
         return (activityId, revisionId);
     }
 
-    private static byte[] CreateOfficePackage(
+    internal static byte[] CreateOfficePackage(
         string extension,
         string text,
         string? externalRelationshipTarget = null,

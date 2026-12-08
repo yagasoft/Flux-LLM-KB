@@ -1,5 +1,7 @@
 using FluxKnowledge.Application.Ports;
 using FluxKnowledge.Application.Indexing;
+using FluxKnowledge.Application.Workers;
+using FluxKnowledge.Domain.Jobs;
 using FluxKnowledge.Domain.Pipeline;
 using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
@@ -33,12 +35,18 @@ public sealed partial class SourceDeletionIntegrationTests
                     ModelFingerprint = "source-deletion-test:1", Dimensions = 1, IndexPath = "synthetic-capture-" + id.ToString("N"),
                     MetadataChecksum = new string('a', 64), VectorCount = 0, CreatedAtUtc = now, ValidatedAtUtc = now });
             if (owned)
+            {
+                var job = await setup.Jobs.SingleAsync(value => value.Id == source.JobId);
+                job.Stage = (int)PipelineStage.Embed;
+                job.Operation = PipelineOperations.Embed;
+                setup.IndexGenerations.Local.Single(value => value.Id == target).EmbeddingJobId = job.Id;
                 setup.Artifacts.Add(new() { Id = Guid.NewGuid(), PipelineRecordId = source.RecordId, SourceRevision = 1,
                     Stage = (int)PipelineStage.Embed, ContentHash = new string('a', 64),
                     ContentType = EmbedDraftDefaults.ArtifactContentType, SearchText = target.ToString("D"), CreatedAtUtc = now });
+            }
             await setup.SaveChangesAsync();
         }
-        var foreign = await AddVectorAsync(control, target, "foreign shared membership", now);
+        var foreign = await AddVectorAsync(control, unrelated, "foreign shared membership", now);
         await using (var setup = CreateContext())
         {
             setup.IndexGenerationVectors.Add(new() { GenerationId = target, VectorId = foreign.VectorId });
@@ -64,5 +72,84 @@ public sealed partial class SourceDeletionIntegrationTests
         Assert.False(await check.IndexGenerations.Where(value => value.Id == unrelated || value.Id == format2)
             .AnyAsync(value => value.RetiredAtUtc != null));
         Assert.False((await check.Vectors.SingleAsync(value => value.VectorId == foreign.VectorId)).IsDeleted);
+    }
+
+    [NativeSqlServerTheory]
+    [InlineData("foreign-vectors")]
+    [InlineData("foreign-stale-membership")]
+    [InlineData("mixed-vectors")]
+    [InlineData("owned-vectors")]
+    [InlineData("foreign-empty")]
+    [InlineData("ambiguous-empty")]
+    [InlineData("owned-empty")]
+    public async Task An_embed_artifact_alone_cannot_grant_cleanup_of_another_roots_draft(string draftShape)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var deleting = await SeedRootAsync("draft-pointer-owner", SourceRootState.Deleting, now);
+        var foreign = await SeedRootAsync("draft-pointer-foreign", SourceRootState.Enabled, now);
+        var operationId = await AddDeletionAsync(deleting, now);
+        var generationId = Guid.NewGuid();
+        var staleMembership = draftShape == "foreign-stale-membership";
+        var otherGenerationId = Guid.NewGuid();
+        var hasVectors = draftShape is "foreign-vectors" or "mixed-vectors" or "owned-vectors" || staleMembership;
+        var owned = draftShape is "owned-empty" or "owned-vectors";
+        await using (var seed = CreateContext())
+        {
+            seed.IndexGenerations.Add(new() { Id = generationId, ModelFingerprint = "source-deletion-test:1", Dimensions = 1,
+                MetadataChecksum = new string('a', 64), VectorCount = draftShape == "mixed-vectors" ? 2 : hasVectors ? 1 : 0,
+                CreatedAtUtc = now });
+            if (staleMembership)
+                seed.IndexGenerations.Add(new() { Id = otherGenerationId, ModelFingerprint = "source-deletion-test:1", Dimensions = 1,
+                    MetadataChecksum = new string('b', 64), VectorCount = 1, CreatedAtUtc = now });
+            await SaveEmbedPointerAsync(seed, deleting, draftShape is "owned-empty" or "ambiguous-empty");
+            if (draftShape is "foreign-empty" or "ambiguous-empty")
+                await SaveEmbedPointerAsync(seed, foreign, completed: true);
+            await seed.SaveChangesAsync();
+        }
+        if (hasVectors)
+        {
+            if (draftShape is "mixed-vectors" or "owned-vectors")
+                await AddVectorAsync(deleting, generationId, "owned draft vectors", now);
+            if (!owned)
+                await AddVectorAsync(foreign, generationId, "foreign draft vectors", now);
+            var staleVector = staleMembership ? await AddVectorAsync(deleting, otherGenerationId, "stale member", now) : null;
+            await using var seed = CreateContext();
+            if (staleVector is not null)
+            {
+                seed.IndexGenerationVectors.Add(new() { GenerationId = generationId, VectorId = staleVector.VectorId });
+                await seed.SaveChangesAsync();
+            }
+            await seed.PipelineRecords.Where(value => value.Id == foreign.RecordId)
+                .ExecuteUpdateAsync(update => update.SetProperty(value => value.CompletionCriteriaMet, false));
+        }
+
+        var store = new SqlSourceDeletionStore(SqlTestData.CreateFactory(_fixture), TimeProvider.System);
+        await AdvanceSqlToFilesAsync(store, operationId, stopAtCutover: true);
+        await using var check = CreateContext();
+        Assert.Equal(owned, await check.SourceDeletionCleanupItems.AnyAsync(target => target.SourceDeletionOperationId == operationId &&
+            target.StorageKind == 2 && target.RelativePath == generationId.ToString("N")));
+        if (!owned)
+        {
+            Assert.True(await check.IndexGenerations.AnyAsync(generation => generation.Id == generationId && generation.RetiredAtUtc == null));
+            Assert.True(await check.PipelineRecords.AnyAsync(record => record.Id == foreign.RecordId && !record.IsDeleted));
+        }
+
+        async Task SaveEmbedPointerAsync(FluxKnowledgeDbContext context, SeededRoot source, bool completed)
+        {
+            var artifact = new ArtifactEntity { Id = Guid.NewGuid(), PipelineRecordId = source.RecordId, SourceRevision = 1,
+                Stage = (int)PipelineStage.Embed, ContentHash = EmbedDraftDefaults.EmptyArtifactContentHash,
+                ContentType = EmbedDraftDefaults.ArtifactContentType, SearchText = generationId.ToString("D"), CreatedAtUtc = now };
+            context.Artifacts.Add(artifact);
+            if (!completed) return;
+            var job = await context.Jobs.SingleAsync(value => value.Id == source.JobId);
+            job.Stage = (int)PipelineStage.Embed;
+            job.Operation = PipelineOperations.Embed;
+            job.PublicState = (int)PublicJobState.Completed;
+            var delivery = await context.OutboxMessages.SingleAsync(value => value.JobId == job.Id);
+            delivery.Stage = (int)PipelineStage.Embed;
+            delivery.Operation = PipelineOperations.Embed;
+            delivery.CompletedArtifactId = artifact.Id;
+            delivery.DispatchedAtUtc = now;
+        }
     }
 }

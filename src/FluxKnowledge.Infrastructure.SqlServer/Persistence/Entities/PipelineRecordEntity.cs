@@ -12,6 +12,7 @@ public sealed class PipelineRecordEntity
     public int CurrentStage { get; set; }
     public bool CompletionCriteriaMet { get; set; }
     public bool IsDeleted { get; set; }
+    public DateTimeOffset? CheckpointSupersededAtUtc { get; set; }
     public DateTimeOffset RegisteredAtUtc { get; set; }
     public string? RepositoryRecoveryBindingJson { get; set; }
     public byte[] RowVersion { get; set; } = [];

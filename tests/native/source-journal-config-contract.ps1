@@ -28,6 +28,54 @@ try {
     if ((Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('All') -cne $acl) {throw 'Configuration ACL changed.'}
     Restore-SourceAccessConfigurationChange $change
     if ([Convert]::ToHexString([IO.File]::ReadAllBytes($path)) -cne [Convert]::ToHexString($original)) {throw 'Rollback changed original bytes.'}
+    $directPath=Join-Path $fixture 'direct-predecessor.json'
+    $directOriginal=[ordered]@{Worker=[ordered]@{Enabled=$true};SourceJournal=$options;
+        SourceAccess=[ordered]@{Enabled=$true;PipeName='FluxKnowledge.SourceAccess.direct-test';Other=3};
+        SourceJournalAllowlistOperator=[ordered]@{Origin='http://127.0.0.1:9188';Other=4}}
+    [IO.File]::WriteAllText($directPath,($directOriginal|ConvertTo-Json -Depth 15))
+    $directBefore=Get-SourceAccessConfigurationBytes $directPath
+    $directHash=(Get-FileHash -LiteralPath $directPath).Hash
+    $direct=New-SourceJournalDirectConfigurationChange -Path $directPath -ExpectedBeforeSha256 $directHash
+    if ((Get-FileHash -LiteralPath $directPath).Hash -cne $directHash) {throw 'Direct configuration plan mutated its predecessor.'}
+    $directAfter=ConvertFrom-UniqueConfigurationJson $direct.After
+    if (!$directAfter.SourceJournal.Enabled -or !$directAfter.SourceJournal.SealingEnabled -or
+        $directAfter.SourceJournal.PollSeconds -ne $options.PollSeconds -or
+        ($directAfter.SourceJournal.ApprovedVolumes -join '|') -cne ($options.ApprovedVolumes -join '|') -or
+        $directAfter.SourceJournal.Contains('PipeName') -or $directAfter.SourceAccess.Enabled -or
+        $directAfter.SourceAccess.Contains('PipeName') -or $directAfter.SourceAccess.Other -ne 3 -or
+        $directAfter.SourceJournalAllowlistOperator.Contains('Origin') -or $directAfter.SourceJournalAllowlistOperator.Other -ne 4) {
+        throw 'Direct journal plan changed unrelated settings or kept the helper enabled.'
+    }
+    $wrongHashRefused=$false
+    try { New-SourceJournalDirectConfigurationChange -Path $directPath -ExpectedBeforeSha256 ('A'*64) | Out-Null }
+    catch { $wrongHashRefused=$_.Exception.Message -eq 'direct-journal-configuration-predecessor-changed' }
+    if (!$wrongHashRefused) {throw 'Direct journal plan accepted a stale predecessor.'}
+    if (![System.Linq.Enumerable]::SequenceEqual[byte]($direct.Before,$directBefore)) {throw 'Direct journal plan lost original bytes.'}
+    $directBackup=Join-Path $fixture 'direct-predecessor.backup.json'
+    function DirectPermissions($filePath) {
+        $acl=Get-Acl -LiteralPath $filePath
+        # Compare actual owner, group and ordered rules. NTFS may set the DACL's auto-inherited bookkeeping flag on an atomic replace.
+        @($acl.Owner,$acl.Group,$acl.AreAccessRulesProtected,($acl.Access|ForEach-Object {$_.ToString()}),
+            $acl.GetSecurityDescriptorSddlForm('Access').Replace('D:AI(','D:(')) -join '|'
+    }
+    $directAcl=DirectPermissions $directPath
+    Set-SourceJournalDirectConfigurationChange -Change $direct -BackupPath $directBackup
+    Assert-SourceAccessConfigurationChange $direct
+    if ((Get-FileHash -LiteralPath $directBackup).Hash -cne $directHash -or
+        (DirectPermissions $directPath) -cne $directAcl) {throw 'Atomic cutover lost original bytes or access permissions.'}
+    Restore-SourceJournalDirectConfigurationChange -Change $direct -BackupPath $directBackup
+    Assert-SourceAccessConfigurationChange $direct -Original
+    if (!$direct.RollbackVerified -or (DirectPermissions $directPath) -cne $directAcl) {
+        throw 'Direct cutover rollback lost the original ACL.'
+    }
+    $modifiedAcl=Get-Acl -LiteralPath $directPath
+    $modifiedAcl.SetAccessRuleProtection($true,$true)
+    Set-Acl -LiteralPath $directPath -AclObject $modifiedAcl
+    $permissionsDriftRefused=$false
+    try { Set-SourceJournalDirectConfigurationChange -Change $direct -BackupPath $directBackup }
+    catch { $permissionsDriftRefused=$_.Exception.Message -eq 'direct-journal-configuration-permissions-changed' }
+    if (!$permissionsDriftRefused -or (Get-FileHash -LiteralPath $directPath).Hash -cne $directHash -or
+        (Test-Path -LiteralPath $directBackup)) {throw 'Direct cutover overwrote changed access permissions.'}
     # The reviewed options are not re-opened during activation.
     [IO.File]::WriteAllText($optionsPath,'{}')
     Set-SourceAccessConfigurationChange $change

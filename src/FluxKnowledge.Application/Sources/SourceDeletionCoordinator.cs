@@ -14,7 +14,8 @@ public sealed class SourceDeletionCoordinator(
     IDerivedIndexRecoveryStore? queryCleanupGate = null,
     ILogger<SourceDeletionCoordinator>? logger = null,
     IIndexSourceDeletionMaintenance? indexMaintenance = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    IHostedDatabaseFailureClassifier? databaseFailureClassifier = null)
 {
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     private readonly ILogger<SourceDeletionCoordinator> _logger = logger ?? NullLogger<SourceDeletionCoordinator>.Instance;
@@ -126,6 +127,8 @@ public sealed class SourceDeletionCoordinator(
                 var reason = exception switch
                 {
                     SourceDeletionFailureException failure => failure.ReasonCode,
+                    _ when databaseFailureClassifier?.TryClassify(exception, out var number) == true &&
+                        SourceDeletionFailureException.GetTransientSqlReason(number) is { } sqlReason => sqlReason,
                     TimeoutException => "source-delete-timeout",
                     IOException => "source-delete-io-failed",
                     _ => "source-delete-cleanup-failed"

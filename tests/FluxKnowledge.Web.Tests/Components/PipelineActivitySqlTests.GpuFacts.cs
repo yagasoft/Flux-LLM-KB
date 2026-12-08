@@ -14,6 +14,82 @@ namespace FluxKnowledge.Web.Tests.Components;
 public sealed partial class PipelineActivitySqlTests
 {
     [NativeSqlServerTheory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Interactive_exit_is_historical_only_with_committed_matching_capacity_release(bool matchingRelease, bool matchingExecutor)
+    {
+        await EnableOwnedSnapshotAsync();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedGpuReadLockAsync(now);
+        await using var context = new TestDbContextFactory(_fixture.ConnectionString).CreateDbContext();
+        var task = await context.GpuMiniTasks.SingleAsync(row => row.Id == seed.Task);
+        var workId = task.ParentJobId;
+        var batch = await context.GpuBatches.SingleAsync(row => row.Id == seed.Batch);
+        var dispatch = await context.GpuExecutorDispatches.SingleAsync(row => row.BatchId == seed.Batch);
+        var slot = await context.GpuCapacitySlots.SingleAsync(row => row.SlotKey == seed.Slot);
+        task.ParentJobId = null;
+        task.SourceRevision = 0;
+        var instance = Guid.NewGuid();
+        task.InteractiveExecutorInstanceId = instance;
+        task.InteractiveOwnerProcessId = 123;
+        task.InteractiveOwnerStartedAtUtc = now;
+        task.InteractiveOwnerMachineFingerprint = new string('a', 64);
+        dispatch.ExecutorKey = task.RequiredExecutorKey = matchingExecutor ? $"retrieval-gpu:{instance:N}" : "retrieval-gpu:unrelated";
+        task.QueueDeadlineUtc = now.AddSeconds(10);
+        task.ExecutionDeadlineUtc = now.AddSeconds(30);
+        task.ExecutionState = 3;
+        batch.State = 4;
+        dispatch.State = 3;
+        slot.State = 0;
+        slot.ActiveBatchId = null;
+        slot.OwnerKey = null;
+        context.GpuSchedulerOperationReceipts.Add(new()
+        {
+            OperationId = Guid.NewGuid(), OperationKind = "capacity-reconciliation", BatchId = batch.Id,
+            CapacitySlotKey = slot.SlotKey, OwnerKey = batch.OwnerKey,
+            AdmissionGeneration = batch.AdmissionGeneration + (matchingRelease ? 0 : 1),
+            Accepted = true, Committed = true, CreatedAtUtc = now
+        });
+        foreach (var evidenceClass in new[] { 0, 2 })
+            context.GpuExecutorEvidence.Add(new()
+            {
+                OperationId = Guid.NewGuid(), DispatchId = dispatch.DispatchId, BatchId = batch.Id,
+                CapacitySlotKey = slot.SlotKey, ExecutorKey = dispatch.ExecutorKey, AdmissionGeneration = batch.AdmissionGeneration,
+                EvidenceClass = evidenceClass, VerifierKey = "retrieval-owner-process-exit", ObservedAtUtc = now,
+                RequestFingerprint = new string('a', 64), CreatedAtUtc = now
+            });
+        await context.SaveChangesAsync();
+
+        var historical = matchingRelease && matchingExecutor;
+        if (historical)
+        {
+            var history = await SnapshotReader().ReadPipelineAttentionAsync("historical-gpu", null, 0, default);
+            Assert.Equal("Scheduler release recorded", Assert.Single(history.Items, item => item.Id == task.Id).CapacityStatus);
+        }
+
+        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Snapshot);
+        if (historical)
+        {
+            await context.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO GpuMiniTasks (Id, ParentJobId, SourceRevision, PriorityLane, ModelRuntimeKey,
+                    SettingsFingerprint, EstimatedBytes, AdmissionGeneration, IdempotencyKey, State, CreatedAtUtc)
+                SELECT NEWID(), {workId}, 1, 1, N'synthetic', N'synthetic', 1, 0,
+                    CONCAT(N'newer-gpu-history:', CONVERT(nvarchar(36), NEWID())), 3, {now}
+                FROM (SELECT TOP (4097) 1 AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) newer;
+                """);
+        }
+
+        await using var scope = await SqlSelectedBranchReadScope.CreateAsync(context, [], default);
+        var evidence = await SqlGpuActivityReadEvidence.ReadAsync(context, default, SqlGpuActivityReadPurpose.GpuTasks);
+        var projected = await SqlPipelineActivityQuery.GpuTasks(context, now, new(false, null), scope, evidence)
+            .SingleAsync(row => row.Id == task.Id);
+        Assert.Equal(historical ? "Historical unresolved" : "Outcome uncertain", projected.State);
+        await scope.CompleteAsync(default);
+        await transaction.RollbackAsync();
+    }
+
+    [NativeSqlServerTheory]
     [InlineData("valid")]
     [InlineData("wrong-task")]
     [InlineData("wrong-batch")]

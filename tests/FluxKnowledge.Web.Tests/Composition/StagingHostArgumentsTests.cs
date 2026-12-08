@@ -14,6 +14,7 @@ public sealed class StagingHostArgumentsTests
     [InlineData("--expanded-gpu-indexing", "ExpandedGpuIndexing")]
     [InlineData("--payload-readiness", "PayloadReadiness")]
     [InlineData("--journal-iis", "JournalIis")]
+    [InlineData("--direct-journal-iis", "DirectJournalIis")]
     public void Optional_modes_are_explicit_and_quality_never_selects_migration(string? flag, string expected)
     {
         string[] args = flag is null ? ["--settings-file", "owned"] : ["--settings-file", "owned", flag];

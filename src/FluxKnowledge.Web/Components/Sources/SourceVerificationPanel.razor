@@ -20,10 +20,15 @@
         {
             <dl class="status-grid verification-grid">
                 <div><dt>Recorded source coverage</dt><dd>@Coverage(scanning.Mode)</dd></div>
+                <div><dt>Last completed metadata coverage</dt><dd>@When(scanning.LastNamespaceCoverageAtUtc)</dd></div>
                 <div><dt>Last metadata reconciliation attempt</dt><dd>@When(scanning.LastReconciliationAtUtc)</dd></div>
+                @if (RootState == "Enabled" && scanning.NextWeeklyReconciliationAtUtc is { } weekly)
+                {
+                    <div><dt>Next weekly reconciliation</dt><dd><time datetime="@weekly.ToString("O")">@When(weekly)</time></dd></div>
+                }
                 <div><dt>Pending changes</dt><dd>@Count(scanning.PendingObligations)</dd></div>
                 <div><dt>Saved journal lag (USN distance)</dt><dd>@(HasMeasuredLag(scanning) ? Count(scanning.DurableJournalLagUsn) : "Not measured")</dd></div>
-                <div><dt>Namespace</dt><dd>@(scanning.NamespaceComplete ? "Complete" : "Metadata reconciliation pending")</dd></div>
+                <div><dt>Namespace</dt><dd>@NamespaceCoverage(scanning)</dd></div>
             </dl>
             @if (scanning.UnresolvedThroughUsn is { } horizon)
             {
@@ -33,9 +38,21 @@
             {
                 <p>Pending namespace reconciliation items: @Count(scanning.NamespaceObligations).</p>
             }
-            @if (!scanning.NamespaceComplete || scanning.Mode == "JournalPartial")
+            @if (!scanning.NamespaceComplete && !scanning.HasCurrentFallbackMetadataCoverage)
             {
-                <p>Journal access and a caught-up cursor can coexist with incomplete source coverage. Follow up on any <a href="#source-scan-issues-heading">path or read issues</a> and reconcile source metadata.</p>
+                <p>@SourceNamespaceStatusPresentation.Describe(scanning.NamespaceGapReason, scanning.UnresolvedThroughUsn.HasValue)</p>
+                @if (scanning.EarlyReconciliationDueAtUtc is { } early && (scanning.NextWeeklyReconciliationAtUtc is null || early < scanning.NextWeeklyReconciliationAtUtc))
+                {
+                    <p>Early metadata reconciliation is due <time datetime="@early.ToString("O")">@When(early)</time>.</p>
+                }
+            }
+            @if (scanning.FileAccessIssueCount > 0)
+            {
+                <p>The indexer could not read @Count(scanning.FileAccessIssueCount) @(scanning.FileAccessIssueCount == 1 ? "file" : "files"). Review the <a href="#source-scan-issues-heading">file access details</a>.</p>
+            }
+            else if (scanning.Mode == "JournalPartial")
+            {
+                <p>Review <a href="#source-scan-issues-heading">scan issues</a> for affected paths.</p>
             }
             @if (scanning.Reason is { } reason) { <p class="diagnostic-value">Change detection: @reason</p> }
         }

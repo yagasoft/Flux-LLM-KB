@@ -518,8 +518,9 @@ public static class WebHostComposition
         sourceJournalOptions.ApprovedVolumes = sourceJournalOptions.ApprovedVolumes.Select(WindowsSourceChangeJournalReader.CanonicalVolume).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (sourceJournalOptions.Enabled && sourceJournalOptions.ApprovedVolumes.Length == 0) throw new InvalidOperationException("Source journal requires approved volumes.");
         services.AddSingleton(sourceJournalOptions);
+        services.TryAddSingleton<WindowsSourceChangeJournalReader>();
         services.AddSingleton<ISourceChangeJournalReader>(provider => sourceJournalOptions.PipeName is null
-            ? new WindowsSourceChangeJournalReader() : OperatingSystem.IsWindows()
+            ? new AllowlistedDirectJournalReader(sourceJournalOptions, provider.GetRequiredService<WindowsSourceChangeJournalReader>()) : OperatingSystem.IsWindows()
                 ? new SourceJournalPipeClient(sourceJournalOptions) : throw new PlatformNotSupportedException("Source journal helper requires Windows."));
         services.AddSingleton<ISourceJournalVolumeInventory, WindowsSourceJournalVolumeInventory>();
         services.AddSingleton<SourceJournalOperator>();

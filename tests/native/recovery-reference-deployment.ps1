@@ -1,4 +1,5 @@
-param([Parameter(Mandatory)][string]$SourceRoot,[Parameter(Mandatory)][string]$ExpectedDatabase)
+param([Parameter(Mandatory)][string]$SourceRoot,[Parameter(Mandatory)][string]$ExpectedDatabase,
+    [Parameter(Mandatory)][string]$WebAssembly)
 $ErrorActionPreference='Stop'
 $normalised=$env:FLUXKNOWLEDGE_RECOVERY_REFERENCE_TEST_SQL -replace '(?i)(^|;)\s*Trust Server Certificate\s*=', '$1TrustServerCertificate=' -replace '(?i)(^|;)\s*Connect Retry Count\s*=', '$1ConnectRetryCount='
 $target=[Data.SqlClient.SqlConnectionStringBuilder]::new($normalised)
@@ -61,6 +62,7 @@ function Invoke-Continuation([string]$mode) {
     $leaseAcquired=$false;$deploymentValidation=$null;$holdReleaseAttempted=$false;$holdReleased=$false
     $ApplyResumableSourceDeletionCleanupMigration=$false;$sourceDeletionCleanupState=$null
     $interactiveHostMutationStarted=$false;$interactiveHostTaskWasEnabled=$false
+    $routineRelease=$false;$routineJournalProtected=$false
     $recoveryWriter=$null
     $sourceJournalHelperState=$null;$sourceJournalNativePorts=$null
     $mutex=[Threading.Mutex]::new($false,'Local\FluxKnowledge.RecoveryFixture.'+[guid]::NewGuid().ToString('N'))
@@ -95,7 +97,44 @@ try {
     try{Save-OutlookHostRestorationReceipt ($receipt+'.directory') @{Version=1;State='test'}}catch{$refused=$true}
     Require $refused 'Invalid receipt replacement unexpectedly succeeded.'
     Require ([int](Sql 'SELECT COUNT(*) FROM dbo.IndexRecoveryWriters WHERE OwnerExitSufficient=1;') -eq 1) 'Failed in-process receipt lost its recoverable writer record.'
-    'PASS: actual updater continuations and Outlook receipt writer lifetimes.'
+    [void](Sql 'DELETE dbo.IndexRecoveryWriters;') # The known fixture writer is still held by this test process.
+
+    $recovery=Join-Path $script:scratch 'Sealing/Recovery'
+    $index=Join-Path $script:scratch 'Sealing/Index'
+    [void][IO.Directory]::CreateDirectory($recovery)
+    [void][IO.Directory]::CreateDirectory($index)
+    $databaseIdentity=Sql "SELECT CONCAT(CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')),N'|',DB_NAME(),N'|',CONVERT(nvarchar(36),database_guid)) FROM sys.database_recovery_status WHERE database_id=DB_ID();"
+    [void](Sql 'UPDATE dbo.IndexRecoveryAudit SET IsValid=1 WHERE Id=1;')
+    $refused=$false
+    try {
+        $wrongIdentity=$databaseIdentity.Substring(0,$databaseIdentity.LastIndexOf('|')+1)+[guid]::NewGuid().ToString('D')
+        $wrong=Start-RecoveryReferenceWrite -ConnectionString $script:connection -RecoveryRoot $recovery -ExpectedDatabaseIdentity $wrongIdentity
+        Close-RecoveryReferenceWrite -Lease $wrong
+    } catch {
+        if ($_.Exception.Message -notlike '*index-recovery-reference-database-incarnation-changed*') { throw }
+        $refused=$true
+    }
+    Require $refused 'A writer admitted a different database incarnation.'
+    Require ([bool](Sql 'SELECT IsValid FROM dbo.IndexRecoveryAudit WHERE Id=1;')) 'The rejected writer invalidated the seal.'
+    Require ([int](Sql 'SELECT COUNT(*) FROM dbo.IndexRecoveryWriters;') -eq 0) 'The rejected writer mutated ownership.'
+    $lease=Start-RecoveryReferenceWrite -ConnectionString $script:connection -RecoveryRoot $recovery -OwnerExitSufficient -ExpectedDatabaseIdentity $databaseIdentity
+    try {
+        $receipt=Complete-DeploymentRecoveryReferenceWrite -Lease $lease -ConnectionString $script:connection -WebRoot (Split-Path -Parent $WebAssembly) -IndexRoot $index
+        Require $receipt.Sealed "A classified deployment did not restore retirement admission: $($receipt.ReasonCode)."
+        Require $lease.Disposed 'The completed writer session remained open during sealing.'
+        Require ([bool](Sql 'SELECT IsValid FROM dbo.IndexRecoveryAudit WHERE Id=1;')) 'The reported seal is not durable.'
+        Require ([int](Sql 'SELECT COUNT(*) FROM dbo.IndexRecoveryWriters;') -eq 0) 'A completed writer still blocks retirement.'
+    } finally { Close-RecoveryReferenceWrite -Lease $lease }
+
+    $lease=Start-RecoveryReferenceWrite -ConnectionString $script:connection -RecoveryRoot $recovery -OwnerExitSufficient
+    try {
+        [void][IO.Directory]::CreateDirectory((Join-Path $recovery 'Unrecognised'))
+        $receipt=Complete-DeploymentRecoveryReferenceWrite -Lease $lease -ConnectionString $script:connection -WebRoot (Split-Path -Parent $WebAssembly) -IndexRoot $index
+        Require (!$receipt.Sealed -and $receipt.ReasonCode -ceq 'index-recovery-packet-unsupported') 'Unknown packet did not block the seal with its exact reason.'
+        Require (![bool](Sql 'SELECT IsValid FROM dbo.IndexRecoveryAudit WHERE Id=1;')) 'An unknown packet left an eligible seal.'
+        Require ([int](Sql 'SELECT COUNT(*) FROM dbo.IndexRecoveryWriters;') -eq 0) 'A successful writer was reported as unfinished after audit refusal.'
+    } finally { Close-RecoveryReferenceWrite -Lease $lease }
+    'PASS: updater continuations, Outlook receipt writer lifetimes and automatic retirement admission.'
 } finally {
     [void](Sql 'DELETE dbo.IndexRecoveryWriters;')
     $resolved=[IO.Path]::GetFullPath($script:scratch)

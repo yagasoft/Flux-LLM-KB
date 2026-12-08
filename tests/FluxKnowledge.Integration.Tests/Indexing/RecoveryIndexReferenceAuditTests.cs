@@ -56,6 +56,68 @@ public sealed class RecoveryIndexReferenceAuditTests : IDisposable
     }
 
     [Theory]
+    [InlineData("Complete", "", true)]
+    [InlineData("RolledBack", "", true)]
+    [InlineData("ReleaseAttempted", "", false)]
+    [InlineData("Complete", "extra-child", false)]
+    [InlineData("Complete", "extra-plan-key", false)]
+    [InlineData("Complete", "edited-proof", false)]
+    [InlineData("Complete", "removed-checkpoint", false)]
+    [InlineData("Complete", "wrong-role", false)]
+    public void Source_lifecycle_packets_require_terminal_exact_bound_metadata(string phase, string fault, bool accepted)
+    {
+        var packet = Packet();
+        var hash = new string('A', 64);
+        string Write(string name, object value)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(value);
+            File.WriteAllBytes(Path.Combine(packet, name), bytes);
+            return Convert.ToHexString(SHA256.HashData(bytes));
+        }
+        var before = new { Web = hash, OutlookHost = hash, Cli = hash };
+        var after = new { Web = hash, OutlookHost = hash };
+        var plan = new Dictionary<string, object>
+        {
+            ["Version"] = 1, ["Commit"] = new string('a', 40),
+            ["Iis"] = new { Identity = "LocalSystem", Site = "FluxKnowledge", App = Path.Combine(_root, "App"),
+                Binding = "127.0.0.1:5137:", StartMode = "AlwaysRunning", IdleTimeout = "00:00:00", Preload = true },
+            ["DatabaseIdentity"] = "disposable-fixture",
+            ["Predecessor"] = "20261122215123_ScheduleRecursiveOutlookCapture",
+            ["Target"] = "20261202004300_AddCheckpointExecutionLineage",
+            ["Migrations"] = new[] { "20261201234054_ScheduleSourceNamespaceGapReconciliation",
+                "20261202002042_IndexSuppressedPhysicalSourceCandidates", "20261202004300_AddCheckpointExecutionLineage" },
+            ["UpSha256"] = hash, ["SchemaContractSha256"] = hash, ["Before"] = before, ["Candidate"] = after, ["PayloadAcls"] = after,
+            ["Config"] = new { Before = hash, After = hash, Acl = hash, ApprovedVolumes = new[] { @"\\?\Volume{f5112333-71ba-4d6d-92ef-fd9571f70c86}\" },
+                JournalPipe = "FluxKnowledge.SourceJournal.fixture", RepairPipe = "FluxKnowledge.SourceAccess.fixture", OperatorOrigin = "http://localhost:5912" },
+            ["Companion"] = new { Task = hash, Launcher = hash, Enabled = true, Config = hash },
+            ["Helper"] = new { Task = hash, Security = hash, Policies = new Dictionary<string, string>
+                { ["policy.json"] = hash, ["journal-policy.json"] = hash, ["root-read-plan.json"] = hash } },
+            ["Operator"] = new { Task = hash, Package = new Dictionary<string, string>
+                { ["binding.json"] = hash, ["run-source-journal-allowlist-operator.ps1"] = hash } }
+        };
+        if (fault == "extra-plan-key") plan["UnclassifiedIndexPath"] = Index;
+        var planHash = Write("source-lifecycle-plan.json", plan);
+        var checkpointHash = phase == "RolledBack" ? "" :
+            Write("source-lifecycle-checkpoints.json", new { ReleaseId = Release, PlanSha256 = planHash, Sha256 = hash });
+        var proofHash = Write("source-lifecycle-held-proof.json", new { Version = 1, ReleaseId = Release, PlanSha256 = planHash,
+            Kind = phase == "RolledBack" ? "Old" : "New", CheckpointRecordSha256 = checkpointHash });
+        Write("source-lifecycle-release.json", new { Phase = phase, ReleaseId = Release, PlanSha256 = planHash, ReleaseProofSha256 = proofHash });
+        foreach (var role in new[] { "Web", "OutlookHost" })
+        {
+            var payload = Directory.CreateDirectory(Path.Combine(packet, role)).FullName;
+            File.WriteAllText(Path.Combine(payload, $"FluxKnowledge.{(fault == "wrong-role" && role == "OutlookHost" ? "Web" : role)}.dll"), "synthetic payload");
+        }
+        if (fault == "extra-child") Write("unknown-reference.json", new { Index });
+        if (fault == "edited-proof") File.AppendAllText(Path.Combine(packet, "source-lifecycle-held-proof.json"), " ");
+        if (fault == "removed-checkpoint") File.Delete(Path.Combine(packet, "source-lifecycle-checkpoints.json"));
+        var audit = new RecoveryIndexReferenceAudit(Index);
+        if (accepted)
+            Assert.Empty(audit.Capture(Recovery).Pins);
+        else
+            Assert.Throws<RecoveryIndexAuditException>(() => audit.Capture(Recovery));
+    }
+
+    [Theory]
     [InlineData("null", true)]
     [InlineData("{}", false)]
     [InlineData("\"unknown-binding\"", false)]

@@ -98,12 +98,35 @@ param(
     [string]$SourceJournalWebBootstrapPacket = '',
     [string]$ExpectedSourceJournalWebBootstrapPacketSha256 = '',
     [string]$ResumeSourceJournalWebBootstrap = '',
+    [switch]$ApplySourceLifecycleRelease,
+    [string]$SourceLifecycleCandidateRoot = '',
+    [string]$ExpectedSourceLifecycleDatabaseIdentity = '',
+    [ValidatePattern('^$|^[A-F0-9]{64}$')][string]$ExpectedSourceLifecyclePlanSha256 = '',
+    [ValidatePattern('^$|^\d{8}T\d{6}Z-[a-f0-9]{12}$')][string]$ResumeSourceLifecycleRelease = '',
+    [ValidatePattern('^$|^[a-f0-9]{40}$')][string]$ExpectedSourceLifecycleRecoveryToolCommit = '',
     [switch]$InspectIndexAdmissionPayloads,
     [switch]$PlanOnly,
     [switch]$Apply
 )
 
 $ErrorActionPreference = "Stop"
+
+$sourceLifecycleRequested=$ApplySourceLifecycleRelease -or $SourceLifecycleCandidateRoot -or $ExpectedSourceLifecycleDatabaseIdentity -or
+    $ExpectedSourceLifecyclePlanSha256 -or $ResumeSourceLifecycleRelease -or $ExpectedSourceLifecycleRecoveryToolCommit
+if ($sourceLifecycleRequested) {
+    $allowed=@('ApplySourceLifecycleRelease','SourceLifecycleCandidateRoot','ExpectedSourceLifecycleDatabaseIdentity',
+        'ExpectedSourceLifecyclePlanSha256','ResumeSourceLifecycleRelease','ExpectedSourceLifecycleRecoveryToolCommit','PlanOnly','Apply','ReadinessTimeoutSeconds')
+    if (!$ApplySourceLifecycleRelease -or $PlanOnly -eq $Apply -or
+        @($PSBoundParameters.Keys | Where-Object {$_ -cnotin $allowed}).Count -or
+        [string]::IsNullOrWhiteSpace($ExpectedSourceLifecycleDatabaseIdentity) -or
+        ($Apply -and !$ExpectedSourceLifecyclePlanSha256) -or
+        ($ResumeSourceLifecycleRelease -and !$ExpectedSourceLifecyclePlanSha256) -or
+        ($ExpectedSourceLifecycleRecoveryToolCommit -and !$ResumeSourceLifecycleRelease) -or
+        ($SourceLifecycleCandidateRoot -and ![IO.Path]::IsPathFullyQualified($SourceLifecycleCandidateRoot)) -or
+        (!$ResumeSourceLifecycleRelease -and !$SourceLifecycleCandidateRoot)) {
+        throw 'source-lifecycle-release-exclusive-plan-or-apply-required'
+    }
+}
 
 if ($SourceJournalWebBootstrapPacket -or $ExpectedSourceJournalWebBootstrapPacketSha256 -or $ResumeSourceJournalWebBootstrap) {
     $allowed = @('SourceJournalWebBootstrapPacket','ExpectedSourceJournalWebBootstrapPacketSha256','ResumeSourceJournalWebBootstrap','PlanOnly','Apply','ReadinessTimeoutSeconds')
@@ -868,9 +891,13 @@ function Assert-DeploymentSourceJournalPredecessorRestorationAllowed {
 }
 
 function Invoke-DeploymentSourceJournalAdmission {
-    param([Parameter(Mandatory)][scriptblock]$Action)
+    param([Parameter(Mandatory)][scriptblock]$Action, [hashtable[]]$CandidatePayloads = @())
     $boundary=Get-DeploymentSourceJournalBoundary
-    if(!$boundary.Protected){&$Action;return}
+    if(!$boundary.Protected){
+        if($CandidatePayloads.Count -gt 0){throw 'journal-routine-release-protection-changed'}
+        &$Action
+        return
+    }
     if($boundary.HelperRecoveryRequired){
         # Matching schema and payloads cannot confirm an interrupted helper
         # upgrade. Only the explicit feature-off path, after bound stopped
@@ -881,7 +908,7 @@ function Invoke-DeploymentSourceJournalAdmission {
         }
         Assert-SourceAccessConfigurationChange -Change $sourceJournalChange
     }
-    $current=@(Get-DeploymentSourceJournalPayloads)
+    $current=if($CandidatePayloads.Count -gt 0){$CandidatePayloads}else{@(Get-DeploymentSourceJournalPayloads)}
     $reviewed=@(foreach($payload in $current){
         $matches=@($ReviewedSourceJournalPayloads|Where-Object {$_ -cmatch ('^'+$payload.Role+'=')})
         if($matches.Count -ne 1){throw 'journal-schema-reviewed-installed-payloads-required'}
@@ -2862,6 +2889,22 @@ Import-Module (Join-Path $PSScriptRoot 'incremental-source-journal-helper-task.p
 Import-Module (Join-Path $PSScriptRoot 'incremental-projection-operator.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'incremental-hybrid-passage-rebuild.psm1') -Force -ErrorAction Stop
 . (Join-Path $PSScriptRoot 'incremental-source-journal-iis.ps1')
+if ($ApplySourceLifecycleRelease) {
+    Import-Module (Join-Path $PSScriptRoot 'incremental-repository-recovery-migration.psm1') -Force -ErrorAction Stop
+    . (Join-Path $PSScriptRoot 'incremental-source-lifecycle-iis.ps1')
+    Invoke-IncrementalSourceLifecycleRelease -CandidateRoot $SourceLifecycleCandidateRoot `
+        -DatabaseIdentity $ExpectedSourceLifecycleDatabaseIdentity -PlanSha256 $ExpectedSourceLifecyclePlanSha256 `
+        -ResumeId $ResumeSourceLifecycleRelease -RecoveryToolCommit $ExpectedSourceLifecycleRecoveryToolCommit -Execute:$Apply
+    return
+}
+if ($Apply -and (Test-Path -LiteralPath $ValidationHoldPath -PathType Leaf)) {
+    Assert-NotReparsePoint -Path $ValidationHoldPath -Message 'Incremental validation hold cannot be a reparse point.'
+    $heldJson=[IO.File]::ReadAllText($ValidationHoldPath)
+    if ($heldJson -cmatch '^"(\d{8}T\d{6}Z-[a-f0-9]{12})"$' -and
+        (Test-Path -LiteralPath (Join-Path $IncrementalRecoveryRoot "$($Matches[1])/source-lifecycle-release.json"))) {
+        throw 'source-lifecycle-held-release-requires-typed-recovery'
+    }
+}
 if($RefreshSourceAccessHelper){
     $path=Join-Path $CanonicalLiveRoot 'Config/appsettings.Production.json'
     $bytes=Get-SourceAccessConfigurationBytes $path
@@ -3309,9 +3352,10 @@ if ($PlanOnly) {
             expected_database_identity=$ExpectedSourceJournalDatabaseIdentity
             reviewed_installed_payloads=@($ReviewedSourceJournalPayloads)
             installed_roots=@(Get-DeploymentSourceJournalPayloads)
-            boundary='Feature history/schema, durable intent or enabled configuration requires the complete reviewed installed set before pool start, task reenable or hold release.'
+            boundary='A protected routine update checks the bound database and retired CLI before opening a recovery writer, then checks the exact published set before stopping hosts. Activation, task reenable and hold release recheck the installed set.'
         }
         source_deletion_pending_queue = $pendingQueuePlan
+        recovery_reference_audit = 'after successful routine release, the privileged updater seals the exact Recovery and Index roots after releasing its writer'
         clean_slate = $false
         preserved = @("Config", "Data", "Runtime", "Recovery", "CodexPlugin")
         source_access_helper_refresh = if($RefreshSourceAccessHelper){@{NoMigrations=$true;Task=$refreshHelperTask;
@@ -3392,6 +3436,10 @@ if ($LASTEXITCODE -ne 0) {
 if (-not [string]::IsNullOrWhiteSpace($sourceStatus)) {
     throw "SourceRoot has uncommitted changes; incremental IIS deployment requires an immutable committed payload."
 }
+$routineArguments=@('SourceRoot','SiteName','SiteUrl','DeployRoot','ReadinessTimeoutSeconds','Apply',
+    'ReviewedSourceJournalPayloads','ExpectedSourceJournalDatabaseIdentity','ReviewedLegacyIndexPayloads')
+$routineRelease=@($PSBoundParameters.Keys | Where-Object { $_ -cnotin $routineArguments }).Count -eq 0
+$routineJournalProtected=$false
 $migrationPlan = $null
 $corpusMigrationState = $null
 $codeDisclosureMigrationState = $null
@@ -3474,6 +3522,23 @@ try {
     if (-not $leaseAcquired) {
         throw "Another incremental IIS deployment is already in progress."
     }
+    if ($routineRelease) {
+        $routineJournalBoundary=Get-DeploymentSourceJournalBoundary
+        $routineJournalProtected=$routineJournalBoundary.Protected
+        if ($routineJournalProtected -or $ExpectedSourceJournalDatabaseIdentity) {
+            if (!$routineJournalProtected -or $routineJournalBoundary.HelperRecoveryRequired -or
+                $routineJournalBoundary.Database.Identity -cne $ExpectedSourceJournalDatabaseIdentity) {
+                throw 'journal-routine-release-database-or-helper-binding-changed'
+            }
+            Assert-SourceJournalSchema $routineJournalBoundary.Database
+            foreach ($role in @('Web','Cli','OutlookHost')) { [void](Get-DeploymentSourceJournalReviewedHash $role) }
+            if ($ReviewedSourceJournalPayloads.Count -ne 3 -or
+                (Get-HybridPayloadFingerprint (Join-Path $SourceJournalHelperRoot 'payload')) -ine
+                (Get-DeploymentSourceJournalReviewedHash 'Cli')) {
+                throw 'journal-routine-release-cli-binding-changed'
+            }
+        }
+    }
     if ($ApplyAncestorReconciliationMigration -and (Test-AncestorReconciliationRequiresOperatorRefresh)) {
         throw 'ancestor-reconciliation-installed-allowlist-operator-requires-supported-refresh'
     }
@@ -3504,7 +3569,9 @@ try {
     if ($ApplyMediaTranscriptionGpuMigration) {
         Assert-SourceAccessConfigurationChange $mediaConfigurationChange -Original
     }
-    $recoveryWriter = Start-RecoveryReferenceWrite -ConnectionString (Get-DeploymentSqlConnectionString) -RecoveryRoot $CanonicalRecoveryRoot
+    $writerBinding=@{}
+    if ($routineJournalProtected) { $writerBinding.ExpectedDatabaseIdentity=$ExpectedSourceJournalDatabaseIdentity }
+    $recoveryWriter = Start-RecoveryReferenceWrite -ConnectionString (Get-DeploymentSqlConnectionString) -RecoveryRoot $CanonicalRecoveryRoot @writerBinding
 
     if ($ApplyRepositoryRecoveryAuthorityMigration -and $ReconcileRepositoryRecoveryRelease) {
         Invoke-RepositoryRecoveryIisUpdate -SourceRoot $SourceRoot -Commit $commit -ExistingRelease $ReconcileRepositoryRecoveryRelease
@@ -3586,6 +3653,14 @@ try {
     }
     Test-ApplicationPayload -Path $candidateRoot
     Publish-InteractiveHostCandidate -SourceRoot $SourceRoot -CandidateRoot $interactiveHostCandidateRoot
+    if ($routineJournalProtected) {
+        $candidatePayloads=@(
+            @{Role='Web';Root=$candidateRoot}
+            @{Role='Cli';Root=(Join-Path $SourceJournalHelperRoot 'payload')}
+            @{Role='OutlookHost';Root=$interactiveHostCandidateRoot}
+        )
+        Invoke-DeploymentSourceJournalAdmission -CandidatePayloads $candidatePayloads -Action {}
+    }
     if ($sourceJournalMode) {
         $journalDatabase=Get-SourceJournalDatabaseState -ConnectionString (Get-DeploymentSqlConnectionString)
         Assert-SourceJournalSchema -DatabaseState $journalDatabase -AllowBaseline:(!$DisableIncrementalSourceScanning)
@@ -4266,13 +4341,16 @@ try {
         Enable-IndexCompatibleOutlookTask -TaskName $InteractiveHostTaskName @companionRelease -ErrorAction Stop | Out-Null
     }
 
-    Complete-RecoveryReferenceWrite -Lease $recoveryWriter
+    $recoveryReferenceAudit=Complete-DeploymentRecoveryReferenceWrite -Lease $recoveryWriter `
+        -ConnectionString (Get-DeploymentSqlConnectionString) -WebRoot $candidateRoot `
+        -IndexRoot (Join-Path $CanonicalLiveRoot 'Data/Index')
     [ordered]@{
         ok = $true
         mode = "applied"
         commit = $commit
         release_root = $releaseRoot
         rollback_payload = $swap.PreviousPayload
+        recovery_reference_audit = $recoveryReferenceAudit
         unattended_discovery_hosting = if ($EnableUnattendedDiscovery) { Get-IncrementalIisHostingSettings } else { $null }
         source_access_configuration_sha256 = if ($sourceAccessChange) { $sourceAccessChange.AfterHash } else { $null }
         dashboard_configuration_sha256 = if ($dashboardSnapshotChange) { $dashboardSnapshotChange.AfterHash } else { $null }

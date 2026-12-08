@@ -3,7 +3,9 @@ using System.Security.Cryptography;
 using System.Text;
 using FluxKnowledge.Application.Indexing;
 using FluxKnowledge.Application.Gpu;
+using FluxKnowledge.Application.Pipeline;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Domain.Jobs;
 using FluxKnowledge.Domain.Pipeline;
 using FluxKnowledge.Domain.Sources;
@@ -26,6 +28,7 @@ public sealed partial class SqlSourceDeletionStore(
     ICorpusAnnPreparationSignal? annPreparation = null) : ISourceDeletionStore
 {
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan TransientSqlRetryDelay = TimeSpan.FromSeconds(30);
 
     public SqlSourceDeletionStore(IDbContextFactory<FluxKnowledgeDbContext> contextFactory)
         : this(contextFactory, TimeProvider.System, null)
@@ -48,12 +51,15 @@ public sealed partial class SqlSourceDeletionStore(
             await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
             var now = timeProvider.GetUtcNow();
+            var retryCutoff = now.Subtract(TransientSqlRetryDelay);
             var operation = attemptedOperation is { } operationId
                 ? await ReadOperationForUpdateAsync(context, operationId, cancellationToken).ConfigureAwait(false)
                 : await context.SourceDeletionOperations.FromSqlInterpolated($"""
                     SELECT TOP (1) *
                     FROM [SourceDeletionOperations] WITH (UPDLOCK, HOLDLOCK, ROWLOCK)
-                    WHERE [State] = {0}
+                    WHERE ([State] = {0} AND ([ReasonCode] IS NULL OR [ReasonCode] NOT IN
+                        ({SourceDeletionFailureException.SqlTimeout}, {SourceDeletionFailureException.SqlDeadlock})
+                        OR [UpdatedAtUtc] <= {retryCutoff}))
                        OR ([State] = {1} AND ([LeaseExpiresAtUtc] IS NULL OR [LeaseExpiresAtUtc] <= {now}))
                     ORDER BY [CreatedAtUtc], [Id]
                     """)
@@ -71,8 +77,10 @@ public sealed partial class SqlSourceDeletionStore(
                 return new SourceDeletionWorkItem(operation.Id, operation.SourceRootId, attemptedLease, operation.Phase)
                 { LeaseExpiresAtUtc = operation.LeaseExpiresAtUtc };
             }
-            if (operation.State != 0 && !(operation.State == 1 &&
-                (operation.LeaseExpiresAtUtc is null || operation.LeaseExpiresAtUtc <= now)))
+            if ((operation.State != 0 && !(operation.State == 1 &&
+                (operation.LeaseExpiresAtUtc is null || operation.LeaseExpiresAtUtc <= now))) ||
+                (operation.State == 0 && operation.UpdatedAtUtc > retryCutoff &&
+                    operation.ReasonCode is { } reason && SourceDeletionFailureException.IsTransientSqlReason(reason)))
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return null;
@@ -118,6 +126,32 @@ public sealed partial class SqlSourceDeletionStore(
         var strategy = executionContext.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
+            SqlSegmentedIndexStore.RootRefreshProof? rootProof = null;
+            var candidateChanged = false;
+            if (workItem.Phase == "rebuild-index" && survivorGeneration is
+                { Generation.FormatVersion: 2, SegmentedCandidateId: { } candidateId, Vectors.Count: 0 })
+            {
+                // A replay may arrive after the committed candidate's staging
+                // was reclaimed. Its durable operation receipt takes precedence.
+                await using (var receiptContext = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var observed = await receiptContext.SourceDeletionOperations.AsNoTracking()
+                        .SingleOrDefaultAsync(operation => operation.Id == workItem.OperationId, cancellationToken).ConfigureAwait(false);
+                    if (ReadPreviousOutcome(observed, workItem) is { } priorReceipt) return priorReceipt;
+                }
+
+                // The sealed staged worklist can be large. Read it before the
+                // publication fence; cutover rechecks the row version and
+                // compares the exact canonical membership inside the fence. The
+                // locked operation read below is still the mutation authority.
+                try
+                {
+                    rootProof = await SqlSegmentedIndexStore.ReadRootRefreshProofAsync(contextFactory, candidateId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (PublicationSnapshotConflictException) { candidateChanged = true; }
+            }
+
             await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
             if (!await SqlCorpusGenerationLeaseStore.TryAcquireCleanupTransactionAsync(context, queryOwnerProbe, cancellationToken).ConfigureAwait(false))
@@ -325,15 +359,24 @@ public sealed partial class SqlSourceDeletionStore(
                 if (survivorGeneration is null || survivorGeneration.Generation.FormatVersion != 2 ||
                     survivorGeneration.SegmentedCandidateId is null || survivorGeneration.Vectors.Count != 0)
                     return await RefuseAsync(context, transaction, operation, "source-delete-index-candidate-invalid", cancellationToken);
-                IndexPublicationCandidateEntity candidate;
-                try { candidate = await SqlSegmentedIndexStore.ValidateRefreshBeforeAsync(context, survivorGeneration, cancellationToken); }
-                catch (FluxKnowledge.Application.Pipeline.PublicationSnapshotConflictException)
+                if (candidateChanged)
+                    return await CommitUnitAsync(context, transaction, operation, "rebuild-index", cancellationToken,
+                        "source-delete-index-candidate-stale", progressed: false, continueImmediately: false);
+                try
                 {
+                    var candidate = await SqlSegmentedIndexStore.ValidateRefreshBeforeAsync(context, survivorGeneration,
+                        cancellationToken, rootProof).ConfigureAwait(false);
+                    await SqlSegmentedIndexStore.ActivateAsync(context, candidate, indexState, timeProvider.GetUtcNow(),
+                        cancellationToken, rootProof).ConfigureAwait(false);
+                }
+                catch (PublicationSnapshotConflictException)
+                {
+                    // Both proof refusals precede activation writes. Capture
+                    // retirement targets only after this exact validation.
                     return await CommitUnitAsync(context, transaction, operation, "rebuild-index", cancellationToken,
                         "source-delete-index-candidate-stale", progressed: false, continueImmediately: false);
                 }
                 await CaptureCleanupTargetsAsync(context, operation, revisionIds, recordIds, targetVectorIds, cancellationToken);
-                await SqlSegmentedIndexStore.ActivateAsync(context, candidate, indexState, timeProvider.GetUtcNow(), cancellationToken);
                 var committed = await CommitUnitAsync(context, transaction, operation, "cleanup-memberships", cancellationToken);
                 annPreparation?.RequestPreparation();
                 return committed;
@@ -413,16 +456,8 @@ public sealed partial class SqlSourceDeletionStore(
             });
         }
 
-        var ownedGenerationIds = (await context.Artifacts.Where(artifact =>
-                    recordIds.Contains(artifact.PipelineRecordId) &&
-                    artifact.Stage == (int)PipelineStage.Embed &&
-                    artifact.ContentType == EmbedDraftDefaults.ArtifactContentType)
-                .Select(artifact => artifact.SearchText)
-                .ToArrayAsync(cancellationToken).ConfigureAwait(false))
-                .Select(value => Guid.TryParse(value, out var generationId) ? generationId : Guid.Empty)
-                .Where(static generationId => generationId != Guid.Empty)
-                .Distinct()
-                .ToArray();
+        var ownedGenerationIds = await ReadProvenLegacyArtifactDraftIdsAsync(context, recordIds, cancellationToken)
+            .ConfigureAwait(false);
         var checkpointIds = await (from generation in context.IndexGenerations
             join job in context.Jobs on generation.EmbeddingJobId equals job.Id
             where recordIds.Contains(job.PipelineRecordId)
@@ -430,7 +465,10 @@ public sealed partial class SqlSourceDeletionStore(
         ownedGenerationIds = ownedGenerationIds.Union(checkpointIds).ToArray();
         IQueryable<Guid>? candidateIds = null;
         if (await targetVectorIds.AnyAsync(cancellationToken).ConfigureAwait(false))
-            candidateIds = context.IndexGenerationVectors.Where(membership => targetVectorIds.Contains(membership.VectorId))
+            // Membership in a placed, validated projection is withdrawal
+            // evidence. Draft membership has no authority over another owner.
+            candidateIds = context.IndexGenerationVectors.Where(membership => targetVectorIds.Contains(membership.VectorId) &&
+                membership.Generation.IndexPath != string.Empty && membership.Generation.ValidatedAtUtc != null)
                 .Select(membership => membership.GenerationId).Distinct();
         if (ownedGenerationIds.Length > 0)
         {
