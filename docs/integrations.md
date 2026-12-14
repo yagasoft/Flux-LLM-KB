@@ -191,8 +191,9 @@ and the ordinary worker creates its draft. Git capture authority remains require
 bounded pages and opaque query-bound cursors.
 
 `corpus.search` searches published retained text across `all`, one registered
-`root_id`, or a canonical Windows `cwd` workspace. It returns bounded canonical
-passages, source and owner identity, typed locations where retained provenance
+`root_id`, or an absolute Windows drive path in `cwd`. Use the path registered for
+the workspace. Either slash is accepted as a directory separator. Search returns
+bounded canonical passages, source and owner identity, typed locations where retained provenance
 supports them, and an opaque `evidence_ref`. `corpus.read` accepts that reference
 and returns up to 4,096 UTF-16 units of surrounding retained context while
 rechecking current publication and deletion state. Both operations have a

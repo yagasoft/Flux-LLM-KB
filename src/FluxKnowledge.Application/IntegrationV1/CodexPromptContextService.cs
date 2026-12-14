@@ -43,6 +43,7 @@ public sealed class CodexPromptContextService(
         if (string.IsNullOrWhiteSpace(cwd)) return Result("workspace-missing");
         var query = CodexPromptContextPolicy.Analyse(prompt);
         if (!query.Eligible) return Result("query-insufficient");
+        if (cwd.Contains('/')) return Result("scope-unavailable");
 
         using var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(1750), _clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);

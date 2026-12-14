@@ -76,6 +76,7 @@ public sealed partial class SqlDocumentOcrHandoffTests
     }
 
     [NativeSqlServerTheory]
+    [InlineData("unchanged-publication")]
     [InlineData("different-publication")]
     [InlineData("deleted-record")]
     [InlineData("incomplete-stage")]
@@ -106,8 +107,18 @@ public sealed partial class SqlDocumentOcrHandoffTests
         }
         await using var verify = await seed.Factory.CreateDbContextAsync();
         var current = await SqlCurrentSourceActivities.Query(verify).Select(value => value.Id).ToArrayAsync();
-        Assert.Contains(seed.FailedChildActivityId, current);
+        Assert.Equal(change != "unchanged-publication", current.Contains(seed.FailedChildActivityId));
         Assert.Contains(independentId, current);
+
+        var fileActivities = SqlCurrentSourceActivities.QueryWithoutDocumentInputs(verify);
+        Assert.DoesNotContain("manualAncestor", fileActivities.ToQueryString(), StringComparison.Ordinal);
+        var expectedFiles = await SqlCurrentSourceActivities.Query(verify)
+            .Where(value => value.SourceRevision.OriginKind != 2).Select(value => value.Id).ToArrayAsync();
+        var currentFiles = await fileActivities.Select(value => value.Id).ToArrayAsync();
+        Assert.Equal(expectedFiles.Order(), currentFiles.Order());
+        Assert.Contains(independentId, currentFiles);
+        Assert.DoesNotContain(seed.FailedChildActivityId, currentFiles);
+
         Assert.Single(await verify.GpuExecutorResultReceipts.ToArrayAsync());
         Assert.Equal((int)GpuMiniTaskExecutionState.Completed, (await verify.GpuMiniTasks.SingleAsync()).ExecutionState);
     }

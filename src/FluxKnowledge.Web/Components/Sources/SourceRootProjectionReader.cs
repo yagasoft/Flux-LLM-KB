@@ -465,7 +465,7 @@ public sealed class SourceRootProjectionReader(
         var unadmittedLegacyText = SqlCurrentSourceActivities.UnadmittedLegacyTextIds(context)
             .Select(id => new { ActivityId = (Guid?)id });
         var activityRows = await (
-            from activity in SqlCurrentSourceActivities.Query(context)
+            from activity in SqlCurrentSourceActivities.QueryWithoutDocumentInputs(context)
             join revision in currentFiles on activity.SourceRevisionId equals revision.Id
             join assessmentValue in unadmittedLegacyText on (Guid?)activity.Id equals assessmentValue.ActivityId into assessmentValues
             from assessment in assessmentValues.DefaultIfEmpty()

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using FluxKnowledge.Application.Documents;
 using FluxKnowledge.Application.Sources;
 using FluxKnowledge.Domain.Sources;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
@@ -6,6 +7,7 @@ using FluxKnowledge.Infrastructure.SqlServer.Persistence.Entities;
 using FluxKnowledge.Integration.Tests.Support;
 using FluxKnowledge.Web.Components.Sources;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -84,13 +86,39 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
                 FROM #StatusRows;
                 DROP TABLE #StatusRows;
                 """);
+            if(staleRootStatistics)
+            {
+                // Include both recovery-kind and unrelated relations. None has a matching
+                // publication proof, so all existing file counts must remain exact.
+                await setup.Database.ExecuteSqlInterpolatedAsync($"""
+                    SELECT activity.Id, ROW_NUMBER() OVER(ORDER BY activity.Id) AS N
+                    INTO #StatusActivityIds FROM dbo.SourceActivities activity
+                    WHERE activity.Reason = 'fixture-existing-policy';
+                    INSERT dbo.SourceActivityRelations(Id,PredecessorActivityId,SuccessorActivityId,RelationshipKind,ReasonCode,CreatedAtUtc)
+                    SELECT NEWID(), prior.Id, successor.Id,
+                        CASE WHEN prior.N <= 10 THEN {DocumentProcessingInput.DocumentRecoveryChildRelationship}
+                             ELSE 'superseded-by-retained-processor' END,
+                        CASE WHEN prior.N <= 10 THEN {DocumentProcessingInput.DocumentRecoveryVersion}
+                             ELSE 'superseded-by-retained-csharp-code' END,
+                        {now}
+                    FROM #StatusActivityIds prior JOIN #StatusActivityIds successor ON successor.N = prior.N + 7000
+                    WHERE prior.N <= 7000;
+                    DROP TABLE #StatusActivityIds;
+                    """);
+            }
         }
-        await using var context=new FluxKnowledgeDbContext(options);
+        var commands = new List<string>();
+        var projectionOptions = new DbContextOptionsBuilder<FluxKnowledgeDbContext>(options)
+            .LogTo(commands.Add, [RelationalEventId.CommandExecuted]).Options;
+        await using var context=new FluxKnowledgeDbContext(projectionOptions);
         await context.Database.OpenConnectionAsync();
         var before=await LogicalReadsAsync(context);
         var timer=Stopwatch.StartNew();
         var result=await SourceRootProjectionReader.ReadStateSummariesAsync(context,[enabled,deleting],default);
         timer.Stop();
+        var summaryCommand = Assert.Single(commands, text =>
+            text.Contains("File extension is unknown to local source ingestion.", StringComparison.Ordinal));
+        Assert.DoesNotContain("manualAncestor", summaryCommand, StringComparison.Ordinal);
         var reads=await LogicalReadsAsync(context)-before;
         output.WriteLine($"source_status current_files=30000 unrelated_files=6000 logical_reads={reads} elapsed_ms={timer.Elapsed.TotalMilliseconds:F1}");
         foreach(var id in new[]{enabled,deleting})
@@ -108,7 +136,7 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
             var staleWarm=await SourceRootProjectionReader.ReadStateSummariesAsync(context,[enabled,deleting],default);
             timer.Stop();staleWarmReads=await LogicalReadsAsync(context)-before;
             output.WriteLine($"source_status stale_warm_logical_reads={staleWarmReads} stale_warm_elapsed_ms={timer.Elapsed.TotalMilliseconds:F1}");
-            Assert.InRange(staleWarmReads,1,100_000);
+            Assert.InRange(staleWarmReads,1,40_000);
             foreach (var id in new[] { enabled, deleting })
                 AssertEqualFileStates(result[id].Files, staleWarm[id].Files);
             var versions=await context.SourceRootConfigurations.OrderBy(value=>value.Id).Select(value=>value.RowVersion).ToArrayAsync();

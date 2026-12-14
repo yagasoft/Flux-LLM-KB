@@ -182,6 +182,15 @@ public sealed partial class ScopedCorpusRetrievalTests(NativeSqlServerFixture fi
         Assert.Equal(2, candidates.Count);
         Assert.All(candidates, hit => Assert.True(hit.RootId == outerRoot || hit.RootId == nestedRoot));
 
+        var forwardSlashes = await reader.ResolveScopeAsync("workspace", null, "C:/work/nested", CancellationToken.None);
+        Assert.NotNull(forwardSlashes);
+        Assert.Equal(@"C:\work\nested", forwardSlashes.CanonicalCwd);
+        Assert.Equal<Guid>(scope.RootIds, forwardSlashes.RootIds);
+        var nestedMatches = await reader.SearchAsync("workspace marker", forwardSlashes, 5, CancellationToken.None);
+        Assert.Equal(@"C:\work\nested\inner.txt", Assert.Single(nestedMatches).SourceIdentity);
+        Assert.Null(await reader.ResolveScopeAsync("workspace", null, "C:/work/../workshop", CancellationToken.None));
+        Assert.Null(await reader.ResolveScopeAsync("workspace", null, "//?/C:/work", CancellationToken.None));
+
         var differentCase = await reader.ResolveScopeAsync("workspace", null, @"C:\WORK", CancellationToken.None);
         Assert.NotNull(differentCase);
         var caseMatches = await reader.SearchAsync("workspace marker", differentCase, 5, CancellationToken.None);

@@ -81,7 +81,7 @@ public sealed partial class SqlCorpusRetrievalReader(IDbContextFactory<FluxKnowl
             return exists ? new ResolvedCorpusScope("root", [rootId.Value], null) : null;
         }
 
-        if (kind != "workspace" || rootId.HasValue || !TryCanonicalCwd(cwd, out var canonicalCwd))
+        if (kind != "workspace" || rootId.HasValue || !TryCanonicalWorkspaceSearchCwd(cwd, out var canonicalCwd))
             return null;
 
         var roots = await context.SourceRootConfigurations.AsNoTracking()
@@ -392,6 +392,26 @@ public sealed partial class SqlCorpusRetrievalReader(IDbContextFactory<FluxKnowl
 
     private static string Hash(string value) => Convert.ToHexStringLower(
         SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    internal static bool TryCanonicalWorkspaceSearchCwd(string? cwd, out string canonical)
+    {
+        if (!TryCanonicalCwd(cwd?.Replace('/', '\\'), out canonical))
+            return false;
+
+        var relativePath = canonical[3..];
+        return !relativePath.Contains(':') && !relativePath.Any(char.IsControl) &&
+            !relativePath.Split('\\').Any(IsInvalidWindowsDirectoryComponent);
+    }
+
+    internal static bool IsInvalidWindowsDirectoryComponent(string component)
+    {
+        if (component.EndsWith(' ') || component.EndsWith('.')) return true;
+        var stem = component.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
+        return stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+            (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) ||
+                                 stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+             "123456789¹²³".Contains(stem[^1]));
+    }
 
     internal static bool TryCanonicalCwd(string? cwd, out string canonical)
     {

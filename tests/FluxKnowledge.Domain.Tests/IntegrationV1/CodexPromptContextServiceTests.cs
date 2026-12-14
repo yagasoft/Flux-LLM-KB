@@ -37,7 +37,8 @@ public sealed class CodexPromptContextServiceTests
     [Theory]
     [InlineData("What's next?", Workspace, "query-insufficient")]
     [InlineData("What is the retention window?", null, "workspace-missing")]
-    public async Task Vague_or_unscoped_queries_never_search_globally(string prompt, string? cwd, string expected)
+    [InlineData("What is the retention window?", "C:/work/alpha", "scope-unavailable")]
+    public async Task Ineligible_prompt_context_requests_do_not_search(string prompt, string? cwd, string expected)
     {
         var retrieval = new RecordingRetrieval([Hit()], Read(Hit()));
         var result = await new CodexPromptContextService(retrieval).BuildAsync(prompt, cwd, CancellationToken.None);

@@ -40,8 +40,23 @@ public static class SqlCurrentSourceActivities
     public static IQueryable<SourceActivityEntity> Query(FluxKnowledgeDbContext context)
     {
         var documentRecoveries = ReadDocumentRecoveryResolutions(context);
-        var manualOrigins = ReadManualOrigins(context);
-        return context.SourceActivities.AsNoTracking()
+        var recoveredManualFailureIds =
+            from proof in documentRecoveries
+            join origin in ReadManualOrigins(context) on proof.RecoveryActivityId equals origin.RecoveryActivityId
+            select origin.FailedActivityId;
+        return QueryWithDirectRecoveryExclusions(context, documentRecoveries)
+            .Where(activity => activity.State != (int)SourceActivityState.FailedTerminal ||
+                !recoveredManualFailureIds.Contains(activity.Id));
+    }
+
+    internal static IQueryable<SourceActivityEntity> QueryWithoutDocumentInputs(FluxKnowledgeDbContext context) =>
+        // Manual failure proof requires the activity's own revision to be a document input.
+        QueryWithDirectRecoveryExclusions(context, ReadDocumentRecoveryResolutions(context))
+            .Where(activity => activity.SourceRevision.OriginKind != 2);
+
+    private static IQueryable<SourceActivityEntity> QueryWithDirectRecoveryExclusions(
+        FluxKnowledgeDbContext context, IQueryable<DocumentRecoveryResolution> documentRecoveries) =>
+        context.SourceActivities.AsNoTracking()
         .Where(activity => activity.State != (int)FluxKnowledge.Domain.Sources.SourceActivityState.CancelledSuperseded || activity.Reason != RetainedDefaultPolicy.RelationshipKind)
         .Where(activity => !context.SourceActivityRelations.Any(relation =>
             relation.PredecessorActivityId == activity.Id && relation.RelationshipKind == RetainedDefaultPolicy.RelationshipKind &&
@@ -56,10 +71,7 @@ public static class SqlCurrentSourceActivities
                  successor.ProcessorVersion == ZipArchiveRetainedProcessor.Capability.ProcessorVersion && successor.DescriptorFingerprint == ZipArchiveRetainedProcessor.Capability.ProcessorFingerprint ||
                  successor.ProcessorVersion == TarArchiveRetainedProcessor.Capability.ProcessorVersion && successor.DescriptorFingerprint == TarArchiveRetainedProcessor.Capability.ProcessorFingerprint ||
                  successor.ProcessorVersion == RetainedCsharpCodeProcessor.ProcessorVersion && successor.DescriptorFingerprint == RetainedCsharpCodeProcessor.Capability.ProcessorFingerprint))))
-        .Where(activity => !documentRecoveries.Any(proof => proof.PredecessorActivityId == activity.Id ||
-            (activity.State == (int)SourceActivityState.FailedTerminal &&
-             manualOrigins.Any(origin => origin.RecoveryActivityId == proof.RecoveryActivityId && origin.FailedActivityId == activity.Id))));
-    }
+        .Where(activity => !documentRecoveries.Any(proof => proof.PredecessorActivityId == activity.Id));
 
     internal static IQueryable<Guid> ResolvedDocumentRecoveryPredecessors(FluxKnowledgeDbContext context) =>
         ReadDocumentRecoveryResolutions(context).Select(proof => proof.PredecessorActivityId);
