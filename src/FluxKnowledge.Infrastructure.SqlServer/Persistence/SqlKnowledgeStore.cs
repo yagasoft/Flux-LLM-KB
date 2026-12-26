@@ -59,6 +59,12 @@ public sealed class SqlKnowledgeStore(
         return await ResolveCodexWorkspaceAsync(context, cwd, cancellationToken).ConfigureAwait(false);
     }
 
+    public async ValueTask<Guid?> ResolveCodexRecoveryWorkspaceAsync(string cwd, CancellationToken cancellationToken)
+    {
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await ResolveCodexWorkspaceAsync(context, cwd, cancellationToken, recovery: true).ConfigureAwait(false);
+    }
+
     public async ValueTask<IReadOnlyList<KnowledgeSearchResult>> SearchCodexWorkspaceAsync(
         string query, string cwd, int limit, CancellationToken cancellationToken)
     {
@@ -81,12 +87,12 @@ public sealed class SqlKnowledgeStore(
     }
 
     private static async ValueTask<Guid?> ResolveCodexWorkspaceAsync(
-        FluxKnowledgeDbContext context, string cwd, CancellationToken cancellationToken)
+        FluxKnowledgeDbContext context, string cwd, CancellationToken cancellationToken, bool recovery = false)
     {
         if (cwd.Length > 2048 || cwd.Any(char.IsControl) || (cwd.Length > 2 && cwd.AsSpan(2).Contains(':')) ||
             !SqlCorpusRetrievalReader.TryCanonicalCwd(Path.TrimEndingDirectorySeparator(cwd), out var canonicalCwd) ||
             canonicalCwd[3..].Split('\\').Any(SqlCorpusRetrievalReader.IsInvalidWindowsDirectoryComponent))
-            return null;
+            return recovery ? throw new NativeOperationException("scope-unavailable") : null;
 
         var roots = await context.SourceRootConfigurations.AsNoTracking()
             .Select(root => new { root.Id, root.CanonicalPath, root.State })
@@ -97,6 +103,9 @@ public sealed class SqlKnowledgeStore(
             .OrderByDescending(group => group.Key)
             .FirstOrDefault();
         var candidates = closestPath?.ToArray();
+        if (recovery && candidates is not null &&
+            candidates is not [{ State: (int)SourceRootState.Enabled or (int)SourceRootState.Paused }])
+            throw new NativeOperationException("scope-unavailable");
         return candidates is [{ State: not (int)SourceRootState.Deleting } root] ? root.Id : null;
     }
 

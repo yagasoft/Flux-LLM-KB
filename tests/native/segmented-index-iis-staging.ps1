@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$SourceRoot,[Parameter(Mandatory)][string]$OperatorRoot,
+param([Parameter(Mandatory)][string]$SourceRoot,[Parameter(Mandatory)][string]$OperatorRoot,[Parameter(Mandatory)][string]$WebEntryPath,
     [Parameter(Mandatory)][string]$ScratchRoot,[Parameter(Mandatory)][string]$ExpectedDatabase,[switch]$ResumeOfflineMaintenance)
 $ErrorActionPreference='Stop';$VerbosePreference='Continue'
 $root=[IO.Path]::GetFullPath($ScratchRoot)
@@ -82,7 +82,7 @@ if((Join-Path $cli 'FluxKnowledge.Cli.dll').Length -ge 260 -or
 foreach($path in @($web,$companion)){[void][IO.Directory]::CreateDirectory($path)}
 $cliHash=Get-HybridPayloadFingerprint $OperatorRoot
 Copy-SegmentedIndexPayload -Source $OperatorRoot -Destination $cli -ExpectedSha256 $cliHash
-Copy-Item -LiteralPath (Join-Path $OperatorRoot 'FluxKnowledge.Web.dll') -Destination $web
+Copy-Item -LiteralPath $WebEntryPath -Destination $web
 [IO.File]::WriteAllText((Join-Path $web 'FluxKnowledge.Web.runtimeconfig.json'),'{}')
 [IO.File]::WriteAllText((Join-Path $web 'web.config'),'<configuration/>')
 # A never-executed companion PE declares the real role/capability without Office.

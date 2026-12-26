@@ -108,7 +108,7 @@ public static class OcrRecoveryCommand
     }
 
     private static bool MatchesReviewedHistory(FluxKnowledgeDbContext db, string[] history, string[]? plannedHistory) =>
-        history.LastOrDefault() == "20261119201434_AddGpuModelResidencies" &&
+        history.LastOrDefault() == "20261202004300_AddCheckpointExecutionLineage" &&
         plannedHistory is not null && history.SequenceEqual(plannedHistory, StringComparer.Ordinal) &&
         history.SequenceEqual(db.Database.GetMigrations(), StringComparer.Ordinal);
 

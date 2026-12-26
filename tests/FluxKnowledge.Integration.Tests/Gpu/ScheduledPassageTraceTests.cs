@@ -19,7 +19,7 @@ using Xunit;
 namespace FluxKnowledge.Integration.Tests.Gpu;
 
 [Collection("sql-full-text")]
-public sealed class ScheduledPassageTraceTests(NativeSqlServerFixture fixture) : IClassFixture<NativeSqlServerFixture>
+public sealed partial class ScheduledPassageTraceTests(NativeSqlServerFixture fixture) : IClassFixture<NativeSqlServerFixture>
 {
     [NativeSqlServerFact]
     public async Task Owned_callbacks_attribute_real_sql_events_to_distinct_request_spans()
@@ -205,7 +205,7 @@ public sealed class ScheduledPassageTraceTests(NativeSqlServerFixture fixture) :
     }
 
     private static async Task<(SqlGpuSchedulerStore, GpuInteractiveExecutor, Lifecycle)> CreateExecutorAsync(
-        IDbContextFactory<FluxKnowledgeDbContext> factory, string? runtimeKey = null)
+        IDbContextFactory<FluxKnowledgeDbContext> factory, string? runtimeKey = null, IGpuProcessModelResidency? residency = null)
     {
         var store = new SqlGpuSchedulerStore(factory, sourceAdmission: new global::FluxKnowledge.Integration.Tests.Support.FixtureSourceAdmission(factory));
         await using var setup = await factory.CreateDbContextAsync();
@@ -213,7 +213,8 @@ public sealed class ScheduledPassageTraceTests(NativeSqlServerFixture fixture) :
         await setup.SaveChangesAsync();
         var lifecycle = new Lifecycle(store);
         return (store, new GpuInteractiveExecutor(store, lifecycle, store, new ChannelGpuSchedulerWakeSignal(),
-            TimeProvider.System, runtimeKey ?? BgeOfflineModels.GpuRuntimeKey, BgeOfflineModels.GpuSettingsFingerprint, 10), lifecycle);
+            TimeProvider.System, runtimeKey ?? BgeOfflineModels.GpuRuntimeKey, BgeOfflineModels.GpuSettingsFingerprint, 10,
+            residency: residency), lifecycle);
     }
 
     private static async Task WaitForRequestsAsync(IDbContextFactory<FluxKnowledgeDbContext> factory, int count)

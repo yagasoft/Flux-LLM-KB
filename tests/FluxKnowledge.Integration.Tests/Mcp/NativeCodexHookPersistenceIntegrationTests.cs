@@ -50,6 +50,22 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
 
         await Register(workspace, nestedWorkspace, siblingWorkspace);
         var hook = CreateService();
+        await using (var context = await factory.CreateDbContextAsync())
+        {
+            var root = await context.SourceRootConfigurations.SingleAsync(value => value.CanonicalPath == nestedWorkspace);
+            var marker = $"bound-{Guid.NewGuid():N}";
+            var original = Guid.NewGuid().ToString();
+            JsonElement Recovery(Guid? expected) => JsonSerializer.SerializeToElement(new
+            {
+                session_id = original, turn_id = original, last_assistant_message = marker,
+                cwd = nestedWorkspace + @"\child", expected_workspace_root_id = expected
+            });
+            Assert.NotNull((await hook.HandleAsync("Stop", Recovery(null), default)).SystemMessage);
+            Assert.NotNull((await hook.HandleAsync("Stop", Recovery(Guid.NewGuid()), default)).SystemMessage);
+            Assert.False(await context.KnowledgeItems.AnyAsync(note => note.SafeBody == marker));
+            Assert.Null((await hook.HandleAsync("Stop", Recovery(root.Id), default)).SystemMessage);
+            Assert.Equal(root.Id, (await context.KnowledgeItems.SingleAsync(note => note.SafeBody == marker)).CodexWorkspaceRootId);
+        }
         var needle = $"capture-{Guid.NewGuid():N}";
         var turn = Guid.NewGuid().ToString();
         var session = Guid.NewGuid().ToString();
@@ -158,6 +174,158 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
         Assert.Equal("information", visible.Severity);
     }
 
+    [NativeSqlServerTheory]
+    [InlineData(8_713)]
+    [InlineData(16_384)]
+    public async Task Long_Stop_replies_keep_their_searchable_ending_and_replay_once(int length)
+    {
+        var session = Guid.NewGuid().ToString();
+        var turn = Guid.NewGuid().ToString();
+        var ending = $"نتيجة ✅ tail-{Guid.NewGuid():N}";
+        var reply = new string('x', length - ending.Length - 1) + " " + ending;
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            session_id = session, turn_id = turn, last_assistant_message = reply
+        });
+
+        var first = await CreateService().HandleAsync("Stop", payload, default);
+        var replay = await CreateService().HandleAsync("Stop", payload, default);
+
+        Assert.Equal("{\"continue\":true}", JsonSerializer.Serialize(first));
+        Assert.Equal("{\"continue\":true}", JsonSerializer.Serialize(replay));
+        var store = new SqlKnowledgeStore(CreateRetryingFactory());
+        Assert.Equal(reply, Assert.Single(await store.SearchAsync(ending, 10, default)).Content);
+        await using var context = await CreateRetryingFactory().CreateDbContextAsync();
+        Assert.Single(await context.NativeOperationReceipts.Where(receipt =>
+            receipt.ActorSurface == "codex-hook" && receipt.IdempotencyKey == StopIdempotencyKey(session, turn)).ToListAsync());
+        var audit = Assert.Single(await context.AuditEvents.Where(row =>
+            row.EventType == "codex_hook.capture_saved" && row.CorrelationId == CaptureCorrelation(session, turn)).ToListAsync());
+        Assert.DoesNotContain(ending, audit.DetailsJson, StringComparison.Ordinal);
+    }
+
+    [NativeSqlServerFact]
+    public async Task Oversized_Stop_saves_one_searchable_labelled_summary_in_source_order()
+    {
+        var session = Guid.NewGuid().ToString();
+        var turn = Guid.NewGuid().ToString();
+        var first = $"initial-{Guid.NewGuid():N} نتائج ✅.";
+        var last = $"final-{Guid.NewGuid():N} No further change is required.";
+        var reply = first + "\n" + string.Join('\n', Enumerable.Range(0, 2_500)
+            .Select(i => $"Measurement {i} was within the accepted range.")) + "\n" + last;
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            session_id = session, turn_id = turn, last_assistant_message = reply
+        });
+        var hook = CreateService();
+        Assert.Equal("{\"continue\":true}", JsonSerializer.Serialize(await hook.HandleAsync("Stop", payload, default)));
+        Assert.Equal("{\"continue\":true}", JsonSerializer.Serialize(await hook.HandleAsync("Stop", payload, default)));
+
+        var store = new SqlKnowledgeStore(CreateRetryingFactory());
+        var summary = Assert.Single(await store.SearchAsync(last, 10, default)).Content;
+        Assert.StartsWith("Extractive summary of a long Codex reply. ", summary, StringComparison.Ordinal);
+        Assert.Contains(first, summary, StringComparison.Ordinal);
+        Assert.Contains("Measurement ", summary, StringComparison.Ordinal);
+        Assert.EndsWith(last, summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("�", summary, StringComparison.Ordinal);
+        Assert.InRange(summary.Length, 1, 16_384);
+        await using var context = await CreateRetryingFactory().CreateDbContextAsync();
+        Assert.Single(await context.NativeOperationReceipts.Where(receipt =>
+            receipt.ActorSurface == "codex-hook" && receipt.IdempotencyKey == StopIdempotencyKey(session, turn)).ToListAsync());
+    }
+
+    [NativeSqlServerTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Summary_never_bypasses_full_input_screening(int position)
+    {
+        var session = Guid.NewGuid().ToString();
+        var turn = Guid.NewGuid().ToString();
+        var marker = $"unsafe-{Guid.NewGuid():N}";
+        var lines = Enumerable.Repeat("A harmless sentence with ordinary text.", 1000).ToArray();
+        lines[position * 499] = "password=synthetic-test-value";
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            session_id = session, turn_id = turn, last_assistant_message = marker + "\n" + string.Join('\n', lines)
+        });
+        var response = await CreateService().HandleAsync("Stop", payload, default);
+        Assert.True(response.Continue);
+        Assert.Equal("FluxKnowledge could not safely summarise this long reply. Nothing was saved.", response.SystemMessage);
+        await using var context = await CreateRetryingFactory().CreateDbContextAsync();
+        Assert.False(await context.KnowledgeItems.AnyAsync(note => note.SafeBody.Contains(marker)));
+        Assert.False(await context.NativeOperationReceipts.AnyAsync(receipt =>
+            receipt.ActorSurface == "codex-hook" && receipt.IdempotencyKey == StopIdempotencyKey(session, turn)));
+        Assert.False(await context.AuditEvents.AnyAsync(row => row.DetailsJson.Contains(marker)));
+    }
+
+    [NativeSqlServerFact]
+    public async Task Recovery_distinguishes_paused_and_deleting_roots_from_unregistered_directories()
+    {
+        var factory = CreateRetryingFactory();
+        await using var context = await factory.CreateDbContextAsync();
+        var root = new SourceRootConfigurationEntity
+        {
+            Id = Guid.NewGuid(), CanonicalPath = $@"C:\recovery-{Guid.NewGuid():N}", DisplayName = "Recovery",
+            State = 1, Recursive = true, IncludePatternsJson = "[]", ExcludePatternsJson = "[]",
+            MaximumFileBytes = 1024, AllowedClassificationsJson = "[]", ReconciliationCadenceSeconds = 60,
+            ConfigurationRevision = 1, CreatedAtUtc = DateTimeOffset.UtcNow, UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+        context.SourceRootConfigurations.Add(root);
+        await context.SaveChangesAsync();
+        var store = new SqlKnowledgeStore(factory);
+        Assert.Equal(root.Id, await store.ResolveCodexRecoveryWorkspaceAsync(root.CanonicalPath, default));
+        root.State = 2;
+        await context.SaveChangesAsync();
+        var exception = await Assert.ThrowsAsync<NativeOperationException>(async () =>
+            await store.ResolveCodexRecoveryWorkspaceAsync(root.CanonicalPath, default));
+        Assert.Equal("scope-unavailable", exception.ReasonCode);
+    }
+
+    [NativeSqlServerFact]
+    public async Task Replay_only_saves_when_the_original_workspace_matches_the_expected_scope()
+    {
+        var session = Guid.NewGuid().ToString();
+        var turn = Guid.NewGuid().ToString();
+        var cwd = $@"C:\unregistered-{Guid.NewGuid():N}";
+        var marker = $"guarded-{Guid.NewGuid():N}";
+        JsonElement Payload(string path, string? expected) => JsonSerializer.SerializeToElement(new
+        {
+            session_id = session, turn_id = turn, last_assistant_message = marker,
+            cwd = path, expected_workspace_root_id = expected
+        });
+        var hook = CreateService();
+        Assert.NotNull((await hook.HandleAsync("Stop", Payload(cwd, Guid.NewGuid().ToString()), default)).SystemMessage);
+        Assert.NotNull((await hook.HandleAsync("Stop", Payload("relative", null), default)).SystemMessage);
+        var factory = CreateRetryingFactory();
+        await using var context = await factory.CreateDbContextAsync();
+        Assert.False(await context.KnowledgeItems.AnyAsync(note => note.SafeBody == marker));
+        Assert.Null((await hook.HandleAsync("Stop", Payload(cwd, null), default)).SystemMessage);
+        Assert.Null((await context.KnowledgeItems.SingleAsync(note => note.SafeBody == marker)).CodexWorkspaceRootId);
+    }
+
+    [NativeSqlServerFact]
+    public async Task Stop_rejects_a_secret_beyond_the_old_reply_limit_without_saving_a_prefix()
+    {
+        var session = Guid.NewGuid().ToString();
+        var turn = Guid.NewGuid().ToString();
+        var marker = $"long-private-{Guid.NewGuid():N}";
+        var reply = marker + " " + new string('x', 8_100) + " password=synthetic-test-value";
+        var payload = JsonSerializer.SerializeToElement(new
+        {
+            session_id = session, turn_id = turn, last_assistant_message = reply
+        });
+
+        var response = await CreateService().HandleAsync("Stop", payload, default);
+
+        Assert.True(response.Continue);
+        Assert.Equal("Native Codex hook could not access local knowledge; continuing.", response.SystemMessage);
+        Assert.DoesNotContain(marker, JsonSerializer.Serialize(response), StringComparison.Ordinal);
+        await using var context = await CreateRetryingFactory().CreateDbContextAsync();
+        Assert.False(await context.KnowledgeItems.AnyAsync(note => note.SafeBody.Contains(marker)));
+        Assert.False(await context.NativeOperationReceipts.AnyAsync(receipt =>
+            receipt.ActorSurface == "codex-hook" && receipt.IdempotencyKey == StopIdempotencyKey(session, turn)));
+    }
+
     [NativeSqlServerFact]
     public async Task Concurrent_Stop_requests_persist_exactly_one_capture_event()
     {
@@ -241,6 +409,22 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
         Assert.Contains(CodexPromptContextPolicy.Version, audit.DetailsJson, StringComparison.Ordinal);
         Assert.DoesNotContain("private-prompt-sentinel", audit.DetailsJson, StringComparison.Ordinal);
         await AssertProjectedAsync(factory, audit);
+
+        var skipped = await service.HandleAsync(
+            "UserPromptSubmit",
+            JsonSerializer.SerializeToElement(new { prompt = "private-long-prompt" + new string('x', 2048), cwd = @"C:\private-scope" }),
+            CancellationToken.None);
+
+        Assert.True(skipped.Continue);
+        Assert.Null(skipped.SystemMessage);
+        var longPrompt = Assert.Single(await context.AuditEvents
+            .Where(value => value.EventType == "codex_hook.preflight_completed" && value.Id != audit.Id)
+            .ToListAsync());
+        Assert.Equal("information", longPrompt.Severity);
+        Assert.Contains("no_context", longPrompt.DetailsJson, StringComparison.Ordinal);
+        Assert.Contains("prompt-too-long", longPrompt.DetailsJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-", longPrompt.DetailsJson, StringComparison.Ordinal);
+        await AssertProjectedAsync(factory, longPrompt);
     }
 
     [NativeSqlServerFact]
@@ -587,7 +771,8 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
             new SqlKnowledgeStore(factory),
             new LocalPrivateContentDisclosure());
         var facade = new NativeV1Facade(null!, null!, null!, null!, null!, null!, null!, commands);
-        return new NativeCodexHookService(facade, operationStore, knowledgeStore: new SqlKnowledgeStore(factory));
+        return new NativeCodexHookService(facade, operationStore, knowledgeStore: new SqlKnowledgeStore(factory),
+            disclosure: new LocalPrivateContentDisclosure());
     }
 
     private static string StopIdempotencyKey(string sessionId, string turnId) =>

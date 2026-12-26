@@ -1,10 +1,39 @@
+using FluxKnowledge.Application.IntegrationV1;
+using FluxKnowledge.Application.Visibility;
 using FluxKnowledge.Infrastructure.SqlServer.Persistence;
+using FluxKnowledge.Infrastructure.SqlServer.Visibility;
 using Xunit;
 
 namespace FluxKnowledge.Integration.Tests.Visibility;
 
 public sealed class LocalPrivateContentDisclosureTests
 {
+    [Fact]
+    public void Only_long_replies_with_a_complete_bounded_scan_can_be_summarised()
+    {
+        var policy = new LocalPrivateContentDisclosure();
+        var longest = string.Concat(Enumerable.Repeat("A complete line. ", 8_000))[..(128 * 1024)];
+        var ordinary = longest[..16_384];
+        Assert.Null(CodexReplySummary.Create(ordinary, ordinary, policy));
+        Assert.NotNull(CodexReplySummary.Create(longest[..16_385], longest[..16_385], policy));
+        Assert.NotNull(CodexReplySummary.Create(longest, longest, policy));
+        Assert.Null(CodexReplySummary.Create(longest + "x", longest + "x", policy));
+        Assert.True(policy.Evaluate(longest, LocalDisclosureKind.KnowledgeWrite).Withheld);
+        Assert.True(policy.Evaluate(longest, LocalDisclosureKind.KnowledgeRead).Withheld);
+        Assert.Null(CodexReplySummary.Create(longest, longest[..20_000] + " password=hidden", policy));
+        Assert.Null(CodexReplySummary.Create(ordinary + " password=hidden", longest, policy));
+        var unbroken = new string('字', 20_000);
+        Assert.Null(CodexReplySummary.Create(unbroken, unbroken, policy));
+    }
+
+    [Fact]
+    public void Independently_encoded_credentials_cannot_become_an_extract()
+    {
+        var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("password=synthetic"));
+        var reply = encoded + "\n" + string.Concat(Enumerable.Repeat("Ordinary prose. ", 1_200));
+        Assert.Null(CodexReplySummary.Create(reply, reply, new LocalPrivateContentDisclosure()));
+    }
+
     [Fact]
     public void Local_disclosure_withholds_a_synthetic_secret_sentinel_with_a_fixed_reason()
     {

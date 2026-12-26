@@ -272,8 +272,14 @@ SELECT CASE WHEN COUNT(t.object_id) <> 4 THEN 'Unknown'
             WHEN COUNT(c.column_id) = 0 THEN 'Old'
             WHEN SUM(CASE WHEN TYPE_NAME(c.user_type_id) = e.TypeName AND c.is_nullable = e.IsNullable
                             AND c.is_computed = 0 AND (e.TypeName <> N'datetimeoffset' OR c.scale = 7)
-                            AND (e.IsNullable = 1 AND c.default_object_id = 0 OR e.IsNullable = 0 AND
-                                REPLACE(REPLACE(d.definition, N'(', N''), N')', N'') = N'0')
+                            AND (
+                                (e.IsNullable = 1 AND c.default_object_id = 0)
+                                OR (e.IsNullable = 0 AND (
+                                    CONVERT(varbinary(max), REPLACE(REPLACE(d.definition, N'(', N''), N')', N'')) = CONVERT(varbinary(max), N'0')
+                                    -- SQL Server records EF's constant false default as a typed conversion.
+                                    OR (e.TypeName = N'bit' AND CONVERT(varbinary(max), d.definition) = CONVERT(varbinary(max), N'(CONVERT([bit],(0)))'))
+                                ))
+                            )
                           THEN 1 ELSE 0 END) = 4 THEN 'New'
             ELSE 'Unknown' END
 FROM Expected AS e

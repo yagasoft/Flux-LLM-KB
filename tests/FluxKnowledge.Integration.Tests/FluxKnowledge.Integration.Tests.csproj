@@ -8,10 +8,19 @@
     <ProjectReference Include="../../src/FluxKnowledge.Infrastructure.Usearch/FluxKnowledge.Infrastructure.Usearch.csproj" />
     <ProjectReference Include="../../src/FluxKnowledge.Infrastructure.Inference/FluxKnowledge.Infrastructure.Inference.csproj" />
     <ProjectReference Include="../../src/FluxKnowledge.Integrations/FluxKnowledge.Integrations.csproj" />
-    <ProjectReference Include="../../src/FluxKnowledge.Cli/FluxKnowledge.Cli.csproj" />
+    <ProjectReference Include="../../src/FluxKnowledge.Cli/FluxKnowledge.Cli.csproj" OutputItemType="_CliBuildOutput" />
     <ProjectReference Include="../../src/FluxKnowledge.Web/FluxKnowledge.Web.csproj" />
     <ProjectReference Include="../../src/FluxKnowledge.DeterministicWorker/FluxKnowledge.DeterministicWorker.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
+
+  <Target Name="RecordCliBuildOutput" BeforeTargets="GetAssemblyAttributes" DependsOnTargets="ResolveProjectReferences">
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute" Condition="'@(_CliBuildOutput)' != ''">
+        <_Parameter1>FluxKnowledge.Cli.TargetPath</_Parameter1>
+        <_Parameter2>@(_CliBuildOutput->'%(FullPath)')</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
 
   <Target Name="CopyDeterministicWorkerOutput" AfterTargets="Build">
     <PropertyGroup>

@@ -281,6 +281,18 @@ public sealed class CsharpDisclosureProofBuilderTests
             Build(text).Window(0, text.Length), start, 7).Withheld);
     }
 
+    [Theory]
+    [InlineData("[INFO]", false)]
+    [InlineData("[INFO", true)]
+    public void Only_a_closed_label_can_precede_a_long_guard_suffix(string label, bool withheld)
+    {
+        var text = "class C { [InlineData(\"value\")] void M() { // " + label + "\n// ]\n" +
+            string.Concat(Enumerable.Repeat("var harmless = 1;\n", 300)) + "return; } }";
+        var start = text.IndexOf("return;", StringComparison.Ordinal);
+        Assert.Equal(withheld, disclosure.EvaluateCodeGuard(text, LocalDisclosureKind.CodeExcerpt,
+            Build(text).Window(0, text.Length), start, 7).Withheld);
+    }
+
     [Fact]
     public void Oversized_or_cancelled_input_does_not_publish_partial_proof()
     {

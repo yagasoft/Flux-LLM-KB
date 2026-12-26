@@ -360,7 +360,7 @@ public sealed class SqlIndexRecoveryReferenceTests(NativeSqlServerFixture fixtur
         {
             var cli = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true };
-            cli.ArgumentList.Add(typeof(FluxKnowledge.Cli.Commands.IndexRecoveryCommand).Assembly.Location);
+            cli.ArgumentList.Add(CliBuildOutput.GetEntryPath());
             foreach (var argument in new[] { "index-recovery", "retire-archives", "--plan", path, "--plan-sha256", hash }) cli.ArgumentList.Add(argument);
             cli.Environment["ConnectionStrings__FluxKnowledge"] = fixture.ConnectionString;
             using var child = Process.Start(cli)!;

@@ -1293,18 +1293,25 @@ public sealed partial class SourceDeletionIntegrationTests(NativeSqlServerFixtur
         Assert.Equal("completed", (await verification.SourceDeletionOperations.SingleAsync(row => row.Id == operationId)).Phase);
     }
 
-    [NativeSqlServerFact]
-    public async Task Coordinator_retires_an_owned_unplaced_embedding_draft_without_vectors()
+    [NativeSqlServerTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Coordinator_retires_an_owned_unplaced_embedding_draft_without_vectors(bool hasOwningJob)
     {
         var now = DateTimeOffset.Parse("2026-09-18T11:55:00+00:00");
         var deleting = await SeedRootAsync("draft-deleting", SourceRootState.Deleting, now);
         var survivor = await SeedRootAsync("draft-survivor", SourceRootState.Enabled, now);
         var activeGenerationId = Guid.NewGuid();
         var survivorGenerationId = Guid.NewGuid();
-        var ownedDraftId = Guid.NewGuid();
+        var draftId = Guid.NewGuid();
         var operationId = Guid.NewGuid();
         await using (var setup = CreateContext())
         {
+            // A pointer on its own cannot prove ownership of a draft with no vectors.
+            var job = await setup.Jobs.SingleAsync(row => row.Id == deleting.JobId);
+            var delivery = await setup.OutboxMessages.SingleAsync(row => row.JobId == job.Id);
+            job.Stage = delivery.Stage = (int)FluxKnowledge.Domain.Pipeline.PipelineStage.Embed;
+            job.Operation = delivery.Operation = PipelineOperations.Embed;
             setup.IndexGenerations.AddRange(
                 new IndexGenerationEntity
                 {
@@ -1319,12 +1326,13 @@ public sealed partial class SourceDeletionIntegrationTests(NativeSqlServerFixtur
                 },
                 new IndexGenerationEntity
                 {
-                    Id = ownedDraftId,
+                    Id = draftId,
+                    EmbeddingJobId = hasOwningJob ? job.Id : null,
                     ModelFingerprint = "source-deletion-test:1",
                     Dimensions = 1,
                     IndexPath = string.Empty,
                     MetadataChecksum = new string('0', 64),
-                    VectorCount = 1,
+                    VectorCount = 0,
                     CreatedAtUtc = now
                 });
             setup.Artifacts.Add(new ArtifactEntity
@@ -1333,9 +1341,9 @@ public sealed partial class SourceDeletionIntegrationTests(NativeSqlServerFixtur
                 PipelineRecordId = deleting.RecordId,
                 SourceRevision = 1,
                 Stage = (int)FluxKnowledge.Domain.Pipeline.PipelineStage.Embed,
-                ContentHash = new string('d', 64),
-                ContentType = "application/vnd.fluxknowledge.embedding-set+binary",
-                SearchText = ownedDraftId.ToString("D"),
+                ContentHash = EmbedDraftDefaults.EmptyArtifactContentHash,
+                ContentType = EmbedDraftDefaults.ArtifactContentType,
+                SearchText = draftId.ToString("D"),
                 CreatedAtUtc = now
             });
             setup.SourceDeletionOperations.Add(new SourceDeletionOperationEntity
@@ -1384,7 +1392,10 @@ public sealed partial class SourceDeletionIntegrationTests(NativeSqlServerFixtur
         Assert.True(await coordinator.RunOneAsync(CancellationToken.None));
 
         await using var verification = CreateContext();
-        Assert.NotNull((await verification.IndexGenerations.SingleAsync(row => row.Id == ownedDraftId)).RetiredAtUtc);
+        var draft = await verification.IndexGenerations.SingleAsync(row => row.Id == draftId);
+        if (hasOwningJob) Assert.NotNull(draft.RetiredAtUtc);
+        else Assert.Null(draft.RetiredAtUtc);
+        Assert.Null(draft.EmbeddingJobId);
         Assert.False(await verification.Artifacts.AnyAsync(row => row.PipelineRecordId == deleting.RecordId));
         Assert.NotNull(await verification.SourceRootConfigurations.SingleOrDefaultAsync(row => row.Id == survivor.RootId));
     }

@@ -45,6 +45,51 @@ try{
  $journal=Get-SourceJournalDatabaseState $testConnection
  $projection=Get-SegmentedIndexDatabaseState $testConnection
  Assert-SourceJournalComposedApplicationSchema -JournalState $journal -ProjectionState $projection
+ $defaultDrift = [ordered]@{
+     Nonzero = 'ALTER TABLE dbo.OutlookCaptureProfiles ADD DEFAULT (1) FOR IncludeSubfolders;'
+     Nullable = 'ALTER TABLE dbo.OutlookCaptureProfiles ALTER COLUMN IncludeSubfolders bit NULL;
+         ALTER TABLE dbo.OutlookCaptureProfiles ADD DEFAULT (0) FOR IncludeSubfolders;'
+     WrongType = 'ALTER TABLE dbo.OutlookCaptureProfiles ALTER COLUMN IncludeSubfolders tinyint NOT NULL;
+         ALTER TABLE dbo.OutlookCaptureProfiles ADD DEFAULT (0) FOR IncludeSubfolders;'
+ }
+ foreach ($drift in $defaultDrift.GetEnumerator()) {
+   $changedJournal = & (Get-Module 'incremental-source-journal-migration') {
+     param($connectionString, $alter)
+     $connection = New-SourceJournalDatabaseConnection $connectionString
+     try {
+         $connection.Open()
+         $transaction = $connection.BeginTransaction([Data.IsolationLevel]::Serializable)
+         try {
+             $command = $connection.CreateCommand()
+             try {
+                 $command.Transaction = $transaction
+                 $command.CommandText = @'
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID() AND owner_sid = SUSER_SID())
+    THROW 51000, 'Unowned disposable catalogue.', 1;
+DECLARE @constraint sysname = (
+    SELECT name FROM sys.default_constraints
+    WHERE parent_object_id = OBJECT_ID(N'dbo.OutlookCaptureProfiles', N'U')
+      AND parent_column_id = COLUMNPROPERTY(parent_object_id, N'IncludeSubfolders', 'ColumnId')
+);
+IF @constraint IS NULL THROW 51000, 'Missing fixture default.', 1;
+DECLARE @drop nvarchar(256) = N'ALTER TABLE dbo.OutlookCaptureProfiles DROP CONSTRAINT ' + QUOTENAME(@constraint);
+EXEC(@drop);
+'@
+                 $command.CommandText += "`n$alter"
+                 $null = $command.ExecuteNonQuery()
+             } finally { $command.Dispose() }
+             Read-SourceJournalConnectionState $connection $transaction
+         } finally { $transaction.Dispose() }
+     } finally { $connection.Dispose() }
+   } $testConnection $drift.Value
+   try {
+       Expect-Refusal {
+           Assert-SourceJournalComposedApplicationSchema -JournalState $changedJournal -ProjectionState $projection
+       } 'journal-schema-outlook-recursive-capture-successor-invalid'
+   } catch {
+       throw "Outlook $($drift.Key) column drift: $($_.Exception.Message)"
+   }
+ }
  $candidate=Get-SourceDeletionCleanupCandidateDatabase -Root $SourceRoot -MigrationMode $false `
   -ReadState {Get-SourceDeletionCleanupDatabaseState -ConnectionString $testConnection}
  $legacy=Get-SourceDeletionCleanupDatabaseState -ConnectionString $testConnection

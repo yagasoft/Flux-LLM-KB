@@ -14,15 +14,29 @@ public sealed class BgeScheduledPassageInference(GpuInteractiveExecutor executor
     public ValueTask<T> ExecuteWhenIdleAsync<T>(Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work,
         CancellationToken cancellationToken) => ExecuteCoreAsync(work, cancellationToken, true);
 
-    private ValueTask<T> ExecuteCoreAsync<T>(Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work,
+    private async ValueTask<T> ExecuteCoreAsync<T>(Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work,
         CancellationToken cancellationToken, bool declineWhenGpuBusy)
     {
         var (traceId, spanId) = HybridSearchDiagnostics.CurrentCorrelation;
-        return executor.ExecuteWithOwnershipAsync(owner => HybridSearchDiagnostics.WithRequestCorrelationAsync(traceId, spanId, async () =>
+        ValueTask<GpuInteractiveNativeResult<T>> Run(GpuOwnedWorkContext owner) =>
+            HybridSearchDiagnostics.WithRequestCorrelationAsync(traceId, spanId, () =>
+            {
+                HybridSearchDiagnostics.Log.NativeSearch(traceId, spanId, owner.Handle.BatchId.ToString("N"));
+                return models.ExecuteSearchAsync(owner, work, joinSettlement: declineWhenGpuBusy);
+            });
+
+        if (!declineWhenGpuBusy)
+            return await executor.ExecuteWithOwnershipAsync(Run, cancellationToken).ConfigureAwait(false);
+
+        // GPU-first search may use fused hits after a ranking deadline. The cancelled
+        // result alone says nothing about the resident allocation or its SQL owner.
+        var operation = executor.StartOwned(Run, cancellationToken, declineWhenGpuBusy: true);
+        try { return await operation.Result.ConfigureAwait(false); }
+        finally
         {
-            // Immutable IDs outlive the request Activity without changing scheduler context.
-            HybridSearchDiagnostics.Log.NativeSearch(traceId, spanId, owner.Handle.BatchId.ToString("N"));
-            return await models.ExecuteSearchAsync(owner, work).ConfigureAwait(false);
-        }), cancellationToken, declineWhenGpuBusy);
+            var settlement = await operation.Settlement.ConfigureAwait(false);
+            if (settlement.Kind == GpuInteractiveSettlementKind.RetainedUncertain)
+                throw new PassageInferenceOwnershipException();
+        }
     }
 }

@@ -8,14 +8,19 @@ public sealed record KnowledgeItem(
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset? ForgottenAtUtc = null)
 {
+    public const int MaximumBodyCharacters = 16 * 1024;
+
     public bool IsActive => ForgottenAtUtc is null;
 
     public static KnowledgeItem Create(string title, string body, DateTimeOffset createdAtUtc, Guid? id = null)
     {
         var canonicalTitle = KnowledgeText.Canonicalise(title, "invalid-knowledge-title", 256);
-        var canonicalBody = KnowledgeText.Canonicalise(body, "invalid-knowledge-body", 16 * 1024, preserveCase: true);
+        var canonicalBody = CanonicaliseBody(body);
         return new KnowledgeItem(id ?? Guid.NewGuid(), canonicalTitle, canonicalBody, createdAtUtc);
     }
+
+    public static string CanonicaliseBody(string body) =>
+        KnowledgeText.Canonicalise(body, "invalid-knowledge-body", MaximumBodyCharacters, preserveCase: true);
 
     public KnowledgeItem Forget(DateTimeOffset forgottenAtUtc) => this with { ForgottenAtUtc = forgottenAtUtc };
 }

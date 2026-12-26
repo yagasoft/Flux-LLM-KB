@@ -18,12 +18,16 @@ public sealed class BgeGpuInferenceSession(IBgeGpuModelFactory models) : IEmbedd
         _ = BgeOfflineModels.GetRerankerFingerprint(precision);
         return precision;
     }
-    public async ValueTask<GpuInteractiveNativeResult<T>> ExecuteSearchAsync<T>(GpuOwnedWorkContext ownership,
-        Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work)
+    public ValueTask<GpuInteractiveNativeResult<T>> ExecuteSearchAsync<T>(GpuOwnedWorkContext ownership,
+        Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work) =>
+        ExecuteSearchAsync(ownership, work, joinSettlement: false);
+
+    internal async ValueTask<GpuInteractiveNativeResult<T>> ExecuteSearchAsync<T>(GpuOwnedWorkContext ownership,
+        Func<IEmbeddingProvider, IPassageReranker, CancellationToken, ValueTask<T>> work, bool joinSettlement)
     {
         ArgumentNullException.ThrowIfNull(ownership);
         ArgumentNullException.ThrowIfNull(work);
-        var access = new RequestAccess(models, ownership, _precision);
+        var access = new RequestAccess(models, ownership, _precision, joinSettlement);
         try
         {
             access.RequireActive();
@@ -129,9 +133,9 @@ public sealed class BgeGpuInferenceSession(IBgeGpuModelFactory models) : IEmbedd
         private readonly BgeRerankerPrecision _precision;
         private int _ended;
         private int _phase;
-        internal RequestAccess(IBgeGpuModelFactory models, GpuOwnedWorkContext ownership, BgeRerankerPrecision precision)
+        internal RequestAccess(IBgeGpuModelFactory models, GpuOwnedWorkContext ownership, BgeRerankerPrecision precision, bool joinSettlement)
         {
-            _models = models; _ownership = ownership; _precision = precision; Embedding = new EmbeddingAccess(this); Reranker = new RerankerAccess(this);
+            _models = models; _ownership = ownership; _precision = precision; Embedding = new EmbeddingAccess(this); Reranker = new RerankerAccess(this, joinSettlement);
         }
         internal IEmbeddingProvider Embedding { get; }
         internal IPassageReranker Reranker { get; }
@@ -163,7 +167,7 @@ public sealed class BgeGpuInferenceSession(IBgeGpuModelFactory models) : IEmbedd
             }
         }
 
-        private sealed class RerankerAccess(RequestAccess request) : IPassageReranker
+        private sealed class RerankerAccess(RequestAccess request, bool joinSettlement) : IPassageReranker
         {
             public async ValueTask<RerankResult> RerankAsync(string query, IReadOnlyList<RerankPassage> passages, CancellationToken cancellationToken)
             {
@@ -177,11 +181,20 @@ public sealed class BgeGpuInferenceSession(IBgeGpuModelFactory models) : IEmbedd
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, request._ownership.CancellationToken);
                 RerankResult result;
                 var succeeded = false;
+                var borrowReturned = false;
                 try
                 {
-                    using var lease = await OpenMeasuredAsync(() => request._models.OpenRerankerAsync(request._ownership), request._ownership, "reranker").ConfigureAwait(false);
-                    request.RequireActive();
-                    result = await MeasureAsync(() => lease.Model.RerankAsync(query, passages, linked.Token), request._ownership, "reranker", "inference").ConfigureAwait(false);
+                    var lease = await OpenMeasuredAsync(() => request._models.OpenRerankerAsync(request._ownership), request._ownership, "reranker").ConfigureAwait(false);
+                    try
+                    {
+                        request.RequireActive();
+                        result = await MeasureAsync(() => lease.Model.RerankAsync(query, passages, linked.Token), request._ownership, "reranker", "inference").ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lease.Dispose();
+                        borrowReturned = true;
+                    }
                     if (result.ModelFingerprint != BgeOfflineModels.GetRerankerFingerprint(request._precision) || result.Scores.Count != passages.Count ||
                         !result.Scores.Select(score => score.PassageId).SequenceEqual(passages.Select(p => p.PassageId)) ||
                         result.Scores.Any(score => !float.IsFinite(score.Logit)))
@@ -190,6 +203,12 @@ public sealed class BgeGpuInferenceSession(IBgeGpuModelFactory models) : IEmbedd
                 }
                 catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
                 {
+                    // Inspect disposal here, after unwinding the borrow. A catch filter
+                    // runs before the inner finally. The executor still owns the resident
+                    // allocation and must confirm settlement after this callback returns.
+                    if (joinSettlement && borrowReturned && exception is OperationCanceledException &&
+                        request._ownership.ResidentModelUsed && request._ownership.CancellationToken.IsCancellationRequested)
+                        throw;
                     if (!request._ownership.NativeCapacityReleased) throw new PassageInferenceOwnershipException(exception);
                     throw;
                 }

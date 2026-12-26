@@ -5,6 +5,9 @@ public interface ILocalPrivateContentDisclosure
 {
     LocalDisclosureResult Evaluate(string value, LocalDisclosureKind kind);
 
+    // Permission to select extracts only. Neither the input nor the resulting note is approved for disclosure.
+    bool CanSummariseCodexReply(string value) => false;
+
     LocalDisclosureResult EvaluateDecodedText(string value) => Evaluate(value, LocalDisclosureKind.CodeExcerpt);
 
     LocalDisclosureResult EvaluateCode(string value, LocalDisclosureKind kind,

@@ -31,6 +31,8 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
     private async Task MeasureAsync(bool staleRootStatistics)
     {
         var enabled=Guid.NewGuid();var deleting=Guid.NewGuid();var unrelated=Guid.NewGuid();
+        var emptyOffice = Guid.NewGuid();
+        var blockedOffice = Guid.NewGuid();
         var now=DateTimeOffset.UtcNow;
         var options=new DbContextOptionsBuilder<FluxKnowledgeDbContext>().UseSqlServer(fixture.ConnectionString).Options;
         await using(var setup=new FluxKnowledgeDbContext(options))
@@ -84,8 +86,17 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
                     {new string('a',64)},CASE WHEN N%15000 BETWEEN 1 AND 10 THEN {(int)SourceActivityState.Pending} ELSE {(int)SourceActivityState.DeferredUnsupported} END,
                     0,CASE WHEN N%15000 BETWEEN 1 AND 10 THEN NULL ELSE 'fixture-existing-policy' END,{now},{now}
                 FROM #StatusRows;
+                UPDATE activity SET State = {(int)SourceActivityState.FailedTerminal}, Reason = 'fixture-unrelated-failure'
+                FROM SourceActivities activity JOIN #StatusRows rows ON rows.ActivityId = activity.Id
+                WHERE rows.N > 35936;
                 DROP TABLE #StatusRows;
                 """);
+            // Exercise both logical owner queries. With no matching branch members
+            // SQL Server can skip the expensive inner side of the no-text plan.
+            AddOfficeOwner(setup, enabled, emptyOffice, now, RetainedProcessorBranchState.Completed);
+            AddOfficeOwner(setup, enabled, blockedOffice, now, RetainedProcessorBranchState.Blocked);
+            AddOfficeOwner(setup, enabled, Guid.NewGuid(), now, RetainedProcessorBranchState.Completed, suppressed: true);
+            await setup.SaveChangesAsync();
             if(staleRootStatistics)
             {
                 // Include both recovery-kind and unrelated relations. None has a matching
@@ -116,15 +127,25 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
         var timer=Stopwatch.StartNew();
         var result=await SourceRootProjectionReader.ReadStateSummariesAsync(context,[enabled,deleting],default);
         timer.Stop();
-        var summaryCommand = Assert.Single(commands, text =>
-            text.Contains("File extension is unknown to local source ingestion.", StringComparison.Ordinal));
-        Assert.DoesNotContain("manualAncestor", summaryCommand, StringComparison.Ordinal);
         var reads=await LogicalReadsAsync(context)-before;
-        output.WriteLine($"source_status current_files=30000 unrelated_files=6000 logical_reads={reads} elapsed_ms={timer.Elapsed.TotalMilliseconds:F1}");
+        output.WriteLine($"source_status current_files=30002 unrelated_files=6000 logical_reads={reads} elapsed_ms={timer.Elapsed.TotalMilliseconds:F1}");
+        var empty = Assert.Single(result[enabled].Files, file => file.SourceRevisionId == emptyOffice);
+        Assert.Equal("NoText", empty.Category);
+        Assert.Equal("office-document-no-extractable-text", empty.Reason);
+        var blocked = Assert.Single(result[enabled].Files, file => file.SourceRevisionId == blockedOffice);
+        Assert.Equal("Blocked", blocked.Category);
+        Assert.Equal("processor-branch-blocked", blocked.Reason);
+        Assert.Equal(2, result[enabled].SelectedBranches.Count);
+        // A manual failure can only belong to a document input, never a file owner.
+        Assert.Single(commands, sql =>
+            sql.Contains("File extension is unknown to local source ingestion.", StringComparison.Ordinal));
+        Assert.DoesNotContain(commands, sql => sql.Contains("manualAncestor", StringComparison.Ordinal));
         foreach(var id in new[]{enabled,deleting})
         {
             var summary=result[id];
-            Assert.Equal(15000,summary.Known);Assert.Equal(14990,summary.Deferred);Assert.Equal(10,summary.Blocked);
+            Assert.Equal(id == enabled ? 15002 : 15000, summary.Known);
+            Assert.Equal(14990, summary.Deferred);
+            Assert.Equal(id == enabled ? 11 : 10, summary.Blocked);
             Assert.Equal(10,summary.Files.Count(value=>value.Reason==RetainedDefaultPolicy.UnadmittedLegacyTextReason));
         }
         Assert.DoesNotContain(unrelated,result.Keys);
@@ -153,6 +174,40 @@ public sealed class SourceStatusEligibilityReadCostTests(NativeSqlServerFixture 
         Assert.InRange(warmReads,1,100_000);
         foreach (var id in new[] { enabled, deleting })
             AssertEqualFileStates(result[id].Files, warm[id].Files);
+    }
+
+    private static void AddOfficeOwner(FluxKnowledgeDbContext context, Guid rootId, Guid revisionId,
+        DateTimeOffset now, RetainedProcessorBranchState state, bool suppressed = false)
+    {
+        var office = OoxmlStructuralTextProcessor.Capability;
+        var hash = new string('a', 64);
+        var activityId = Guid.NewGuid();
+        var branchId = Guid.NewGuid();
+        context.SourceRevisions.Add(new()
+        {
+            Id = revisionId, SourceRootId = rootId, Revision = 1, StableSourceIdentity = $"office:{revisionId:N}",
+            CanonicalPath = $@"I:\synthetic-status-eligibility\{rootId:N}\{revisionId:N}.docx",
+            Classification = "OoxmlDocumentContainer", Extension = ".docx", ContentSha256 = hash,
+            ByteLength = 4, DiscoveredAtUtc = now, SuppressedAtUtc = suppressed ? now : null
+        });
+        context.SourceActivities.Add(new()
+        {
+            Id = activityId, SourceRevisionId = revisionId, ActivityKind = (int)office.AcceptedActivityKind,
+            ProcessorVersion = office.ProcessorVersion, DescriptorFingerprint = office.ProcessorFingerprint,
+            InputFingerprint = hash, State = (int)SourceActivityState.Completed, CreatedAtUtc = now, UpdatedAtUtc = now
+        });
+        context.SourceProcessorBranches.Add(new()
+        {
+            Id = branchId, SourceRevisionId = revisionId, SourceActivityId = activityId, State = (int)state,
+            InputSha256 = hash, ProcessorVersion = office.ProcessorVersion, ProcessorFingerprint = office.ProcessorFingerprint,
+            CreatedAtUtc = now, UpdatedAtUtc = now
+        });
+        if (state == RetainedProcessorBranchState.Completed)
+            context.SourceProcessorBranchMembers.Add(new()
+            {
+                Id = Guid.NewGuid(), BranchId = branchId, MemberFingerprint = new string('1', 64),
+                Disposition = "skipped", ReasonCode = "office-document-no-extractable-text", CreatedAtUtc = now
+            });
     }
 
     private static void AssertEqualFileStates(

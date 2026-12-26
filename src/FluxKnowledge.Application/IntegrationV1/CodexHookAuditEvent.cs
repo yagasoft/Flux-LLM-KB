@@ -68,7 +68,7 @@ public static class CodexHookPreflightMetadata
         "context-injected" or "context-disabled" or "workspace-missing" or
         "scope-unavailable" or "query-insufficient" or "no-matching-evidence" or
         "evidence-unavailable" or "context-budget" or "retrieval-unavailable" or
-        "retrieval-timeout";
+        "retrieval-timeout" or "prompt-too-long";
 }
 
 /// <summary>Closed metadata vocabulary permitted for a failed Codex-hook event.</summary>

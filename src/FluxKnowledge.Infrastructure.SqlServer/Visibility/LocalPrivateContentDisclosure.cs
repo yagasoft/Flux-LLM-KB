@@ -30,6 +30,13 @@ public sealed partial class LocalPrivateContentDisclosure : ILocalPrivateContent
         "privatekey"
     ];
 
+    public bool CanSummariseCodexReply(string value)
+    {
+        if (value.Length > 128 * 1024) return false;
+        try { return !ContainsSecret(value); }
+        catch (RegexMatchTimeoutException) { return false; }
+    }
+
     public LocalDisclosureResult Evaluate(string value, LocalDisclosureKind kind)
     {
         ArgumentNullException.ThrowIfNull(value);
@@ -171,6 +178,14 @@ public sealed partial class LocalPrivateContentDisclosure : ILocalPrivateContent
             if (structural?.Contains(start) == true) continue;
             if (value[start] == '[' && !HasJsonArrayStart(value.AsSpan(start + 1)))
             {
+                // A code guard cannot treat an unfinished bracket as a closed label.
+                // A later line may contain an unrelated closing bracket.
+                if (structural is not null && value.Length - start > MaximumEmbeddedJsonCandidateCharacters)
+                {
+                    var labelEnd = ScanEmbeddedJsonCandidate(value, start).EndIndex;
+                    if (labelEnd is null || value.AsSpan(start, labelEnd.Value - start).ContainsAny('\r', '\n'))
+                        return true;
+                }
                 // Keep scanning the text and any later structured fragments.
                 // Plain bracketed labels do not use the JSON candidate budget.
                 if (!checkedBareKeys &&

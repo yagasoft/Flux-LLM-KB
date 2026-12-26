@@ -6,6 +6,8 @@ using FluxKnowledge.Application.Contracts;
 using FluxKnowledge.Application.IntegrationV1;
 using FluxKnowledge.Application.Knowledge;
 using FluxKnowledge.Application.Ports;
+using FluxKnowledge.Application.Visibility;
+using FluxKnowledge.Domain.Knowledge;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -50,9 +52,9 @@ public sealed class NativeCodexHookService(
     IStatusEventPublisher? statusPublisher = null,
     TimeProvider? timeProvider = null,
     ICodexPromptContextService? promptContext = null,
-    IKnowledgeStore? knowledgeStore = null)
+    IKnowledgeStore? knowledgeStore = null,
+    ILocalPrivateContentDisclosure? disclosure = null)
 {
-    private const int MaximumSummaryCharacters = 8_000;
     private const string ActorSurface = "codex-hook";
     private readonly INativeV1Facade _facade = facade ?? throw new ArgumentNullException(nameof(facade));
     private readonly INativeOperationStore _operationStore = operationStore ?? throw new ArgumentNullException(nameof(operationStore));
@@ -118,7 +120,7 @@ public sealed class NativeCodexHookService(
 
     private async ValueTask<NativeCodexHookResponse> HandleUserPromptSubmitAsync(JsonElement payload, CancellationToken cancellationToken)
     {
-        var prompt = RequiredText(payload, "prompt", NativeV1ContractLimits.MaximumKnowledgeQueryCharacters);
+        var prompt = RequiredText(payload, "prompt");
         var cwd = OptionalCwd(payload);
         using var overallBudget = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, overallBudget.Token);
@@ -127,9 +129,13 @@ public sealed class NativeCodexHookService(
             CodexPromptContextResult result;
             try
             {
-                result = _promptContext is null
-                    ? new CodexPromptContextResult(null, "context-disabled", 0, 0, 0)
-                    : await _promptContext.BuildAsync(prompt, cwd, linked.Token).ConfigureAwait(false);
+                // The optional search has a smaller input budget than a valid Codex prompt.
+                if (prompt.Length > NativeV1ContractLimits.MaximumKnowledgeQueryCharacters)
+                    result = new CodexPromptContextResult(null, "prompt-too-long", 0, 0, 0);
+                else if (_promptContext is null)
+                    result = new CodexPromptContextResult(null, "context-disabled", 0, 0, 0);
+                else
+                    result = await _promptContext.BuildAsync(prompt, cwd, linked.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && overallBudget.IsCancellationRequested)
             {
@@ -174,11 +180,18 @@ public sealed class NativeCodexHookService(
         string? turnId = null;
         string? summary = null;
         string? cwd = null;
+        var oversized = false;
+        var recovery = payload.TryGetProperty("expected_workspace_root_id", out var expected);
         try
         {
             sessionId = RequiredText(payload, "session_id", 256);
             turnId = RequiredText(payload, "turn_id", 256);
-            summary = RequiredText(payload, "last_assistant_message", MaximumSummaryCharacters);
+            if (!payload.TryGetProperty("last_assistant_message", out var message))
+                throw new NativeCodexHookInputException();
+            // Codex sends null when the turn has no assistant text to capture.
+            if (message.ValueKind == JsonValueKind.Null) return new NativeCodexHookResponse(true);
+            summary = RequiredText(message);
+            oversized = summary.Length > KnowledgeItem.MaximumBodyCharacters;
             var idempotencyKey = IdempotencyKey(sessionId, turnId);
             phase = "receipt_lookup";
             if (await _operationStore.FindReceiptAsync(idempotencyKey, ActorSurface, cancellationToken).ConfigureAwait(false) is not null)
@@ -189,8 +202,27 @@ public sealed class NativeCodexHookService(
             Guid? workspaceRootId = null;
             if (payload.TryGetProperty("cwd", out var cwdValue) && cwdValue.ValueKind == JsonValueKind.String)
                 cwd = cwdValue.GetString();
-            if (knowledgeStore is not null && cwd is not null)
+            if (recovery)
+            {
+                if (knowledgeStore is null || string.IsNullOrWhiteSpace(cwd))
+                    throw new NativeCodexHookInputException();
+                workspaceRootId = await knowledgeStore.ResolveCodexRecoveryWorkspaceAsync(cwd, cancellationToken).ConfigureAwait(false);
+                if (expected.ValueKind == JsonValueKind.Null ? workspaceRootId is not null :
+                    expected.ValueKind != JsonValueKind.String || !expected.TryGetGuid(out var id) || id != workspaceRootId)
+                    throw new NativeCodexHookInputException();
+            }
+            else if (knowledgeStore is not null && cwd is not null)
                 workspaceRootId = await knowledgeStore.ResolveCodexWorkspaceAsync(cwd, cancellationToken).ConfigureAwait(false);
+            if (oversized)
+            {
+                summary = disclosure is null ? null : CodexReplySummary.Create(message.GetString()!, summary, disclosure);
+                if (summary is null)
+                {
+                    await RecordAuditAsync(CodexHookAuditEvent.InputRejected(_timeProvider.GetUtcNow()), cancellationToken).ConfigureAwait(false);
+                    return new NativeCodexHookResponse(true,
+                        SystemMessage: "FluxKnowledge could not safely summarise this long reply. Nothing was saved.");
+                }
+            }
             var mutation = new KnowledgeMutation(
                 "note_create",
                 null,
@@ -220,18 +252,20 @@ public sealed class NativeCodexHookService(
                 "Native Codex Stop persistence failed at {Phase} ({Classification}).",
                 phase,
                 FailureClassification(exception));
-            throw new NativeCodexHookFailureException(phase, [sessionId, turnId, summary, cwd], exception);
+            throw new NativeCodexHookFailureException(phase, [sessionId, turnId, summary, cwd], exception, oversized || recovery);
         }
     }
 
     private static HookFailure DescribeFailure(Exception exception)
     {
         var phase = "user_prompt";
+        var omitDetails = false;
         IReadOnlyList<string> sensitiveValues = [];
         if (exception is NativeCodexHookFailureException hookFailure)
         {
             phase = hookFailure.Phase;
             sensitiveValues = hookFailure.SensitiveValues;
+            omitDetails = hookFailure.OmitDetails;
             exception = hookFailure.InnerException!;
         }
 
@@ -240,7 +274,7 @@ public sealed class NativeCodexHookService(
             FailureClassification(exception),
             ExceptionType(exception),
             SqlErrorNumber(exception),
-            phase == "user_prompt" ? null : ExceptionText(exception, sensitiveValues));
+            phase == "user_prompt" || omitDetails ? null : ExceptionText(exception, sensitiveValues));
     }
 
     private static string FailureClassification(Exception exception) => exception switch
@@ -336,19 +370,19 @@ public sealed class NativeCodexHookService(
         }
     }
 
-    private static string RequiredText(JsonElement payload, string propertyName, int maximumCharacters)
+    private static string RequiredText(JsonElement payload, string propertyName, int maximumCharacters = int.MaxValue)
     {
-        if (!payload.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.String)
-        {
-            throw new NativeCodexHookInputException();
-        }
+        if (!payload.TryGetProperty(propertyName, out var property)) throw new NativeCodexHookInputException();
+        var value = RequiredText(property);
+        if (value.Length > maximumCharacters) throw new NativeCodexHookInputException();
+        return value;
+    }
 
+    private static string RequiredText(JsonElement property)
+    {
+        if (property.ValueKind != JsonValueKind.String) throw new NativeCodexHookInputException();
         var value = Normalise(property.GetString());
-        if (string.IsNullOrWhiteSpace(value) || value.Length > maximumCharacters)
-        {
-            throw new NativeCodexHookInputException();
-        }
-
+        if (string.IsNullOrWhiteSpace(value)) throw new NativeCodexHookInputException();
         return value;
     }
 
@@ -379,8 +413,9 @@ public sealed class NativeCodexHookService(
 
     private sealed class NativeCodexHookInputException : Exception;
 
-    private sealed class NativeCodexHookFailureException(string phase, IEnumerable<string?> sensitiveValues, Exception innerException) : Exception(null, innerException)
+    private sealed class NativeCodexHookFailureException(string phase, IEnumerable<string?> sensitiveValues, Exception innerException, bool omitDetails) : Exception(null, innerException)
     {
+        public bool OmitDetails { get; } = omitDetails;
         public string Phase { get; } = phase;
         public IReadOnlyList<string> SensitiveValues { get; } = sensitiveValues
             .Where(value => !string.IsNullOrWhiteSpace(value))

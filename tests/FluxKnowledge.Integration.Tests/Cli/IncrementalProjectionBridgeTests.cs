@@ -55,7 +55,8 @@ public sealed class IncrementalProjectionBridgeTests(NativeSqlServerFixture fixt
                 var start = new ProcessStartInfo("pwsh") { UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (var value in new[] { "-NoProfile", "-File", Path.Combine(SourceRoot(), "tests", "native", "segmented-index-iis-staging.ps1"),
-                    "-SourceRoot", SourceRoot(), "-OperatorRoot", Path.GetDirectoryName(typeof(IndexProjectionCommand).Assembly.Location)!,
+                    "-SourceRoot", SourceRoot(), "-OperatorRoot", Path.GetDirectoryName(CliBuildOutput.GetEntryPath())!,
+                    "-WebEntryPath", typeof(FluxKnowledge.Web.Endpoints.HealthEndpoints).Assembly.Location,
                     "-ScratchRoot", root, "-ExpectedDatabase", fixture.DatabaseName }) start.ArgumentList.Add(value);
                 if (resume) start.ArgumentList.Add("-ResumeOfflineMaintenance");
                 start.Environment["FLUXKNOWLEDGE_PROJECTION_DEPLOYMENT_TEST_SQL"] = fixture.ConnectionString;

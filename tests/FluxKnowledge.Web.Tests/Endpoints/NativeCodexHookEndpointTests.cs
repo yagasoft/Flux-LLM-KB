@@ -115,6 +115,33 @@ public sealed class NativeCodexHookEndpointTests
     }
 
     [Fact]
+    public async Task Stop_with_no_assistant_message_continues_without_an_invalid_input_warning()
+    {
+        await using var host = await StartAsync();
+        using var response = await host.Client.PostAsJsonAsync("/native/v1/codex/hooks/Stop",
+            new { session_id = "session-1", turn_id = "turn-1", last_assistant_message = (string?)null });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("{\"continue\":true}", await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Audits.Entries);
+    }
+
+    [Fact]
+    public async Task Oversized_Stop_without_a_disclosure_guard_fails_closed_without_echoing_the_reply()
+    {
+        await using var host = await StartAsync();
+        using var response = await host.Client.PostAsJsonAsync("/native/v1/codex/hooks/Stop",
+            new { session_id = "session-1", turn_id = "turn-1", last_assistant_message = new string('x', 16_385) });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var envelope = await ReadAsync(response);
+        Assert.True(envelope.GetProperty("continue").GetBoolean());
+        Assert.Equal("FluxKnowledge could not safely summarise this long reply. Nothing was saved.",
+            envelope.GetProperty("systemMessage").GetString());
+        Assert.Equal(CodexHookAuditOutcome.InputRejected, Assert.Single(host.Audits.Entries).Outcome);
+    }
+
+    [Fact]
     public async Task Invalid_Stop_preserves_its_non_empty_fail_open_system_message()
     {
         await using var host = await StartAsync();
@@ -127,22 +154,50 @@ public sealed class NativeCodexHookEndpointTests
         Assert.Equal("{\"continue\":true,\"systemMessage\":\"Native Codex hook ignored invalid input.\"}", body);
     }
 
-    [Fact]
-    public async Task Oversized_hook_body_returns_a_fail_open_Codex_envelope()
+    [Theory]
+    [InlineData(2049)]
+    [InlineData(64 * 1024)]
+    public async Task Long_prompt_skips_context_without_a_warning_or_a_partial_search(int length)
     {
         await using var host = await StartAsync();
-        var body = "{\"prompt\":\"" + new string('x', 64 * 1024) + "\"}";
-        using var response = await host.Client.PostAsync(
+        using var response = await host.Client.PostAsJsonAsync(
             "/native/v1/codex/hooks/UserPromptSubmit",
-            new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
-        var envelope = await ReadAsync(response);
+            new { prompt = new string('x', length - 2) + "😀", cwd = @"C:\work" });
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.True(envelope.GetProperty("continue").GetBoolean());
+        Assert.Equal("{\"continue\":true}", await response.Content.ReadAsStringAsync());
+        var audit = Assert.Single(host.Audits.Entries);
+        Assert.Equal(CodexHookAuditOutcome.PreflightNoContext, audit.Outcome);
+        Assert.Equal("prompt-too-long", audit.ReasonCode);
+        Assert.Equal(0, audit.ExaminedCount);
+        Assert.Equal(0, audit.InjectedCount);
+        Assert.Null(audit.ExceptionText);
+    }
+
+    [Fact]
+    public async Task Prompt_at_the_normalised_query_limit_still_gets_context()
+    {
+        await using var host = await StartAsync();
+        using var response = await host.Client.PostAsJsonAsync(
+            "/native/v1/codex/hooks/UserPromptSubmit",
+            new { prompt = " " + new string('x', 2046) + "😀 ", cwd = @"C:\work" });
+
+        var envelope = await ReadAsync(response);
+        Assert.Equal("Workspace excerpt with evidence_ref",
+            envelope.GetProperty("hookSpecificOutput").GetProperty("additionalContext").GetString());
+        Assert.Equal(CodexHookAuditOutcome.PreflightContextInjected, Assert.Single(host.Audits.Entries).Outcome);
+    }
+
+    [Fact]
+    public async Task Long_prompt_does_not_mask_an_invalid_workspace_field()
+    {
+        await using var host = await StartAsync();
+        using var response = await host.Client.PostAsJsonAsync(
+            "/native/v1/codex/hooks/UserPromptSubmit",
+            new { prompt = new string('x', 2049), cwd = 1 });
+        var envelope = await ReadAsync(response);
         Assert.Equal("Native Codex hook ignored invalid input.", envelope.GetProperty("systemMessage").GetString());
-        Assert.Collection(
-            host.Audits.Entries,
-            audit => Assert.Equal(CodexHookAuditOutcome.InputRejected, audit.Outcome));
+        Assert.Equal(CodexHookAuditOutcome.InputRejected, Assert.Single(host.Audits.Entries).Outcome);
     }
 
     private static async Task<JsonElement> ReadAsync(HttpResponseMessage response)

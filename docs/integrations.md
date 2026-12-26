@@ -281,6 +281,11 @@ evidence produces only `{"continue":true}`; it never searches all sources or
 falls back to unscoped saved notes. Explicit `knowledge.search` and
 `corpus.search` keep their wider contracts and hybrid behaviour.
 
+For a valid prompt longer than 2,048 UTF-16 units after normalisation, the
+hook skips automatic retrieval and continues without a warning. The metadata
+event records `prompt-too-long` with zero examined and injected results. This
+avoids searching a truncated prompt or storing its contents.
+
 The conservative `workspace-lexical-v1` selector requires two meaningful prompt
 terms or an exact identifier and checks the passage body, not its title or
 header. It can omit useful paraphrases and short follow-ups. The hook has a
@@ -315,7 +320,26 @@ The following request works across MCP, REST and CLI.
 ```
 
 The Codex `Stop` hook records the workspace ID when it saves the final assistant
-reply. Older captures and captures without a registered working directory
+reply. Replies up to 16,384 UTF-16 units after normalisation are saved in full
+subject to the normal disclosure checks. Only longer replies use an explicitly
+labelled extractive summary. Local selection retains the opening, conclusion
+and samples of intervening sentences or lines in their original order. Some
+details may be omitted. No model or external service is involved.
+
+The original and normalised reply must both pass the full privacy scan,
+bounded at 131,072 UTF-16 units. Selected passages are checked separately and
+together, including the final note in its stored form. An unsafe or unscannable
+reply, or one without usable extracts, produces a warning and no note. An explicit null
+`last_assistant_message` means there is no reply to save. A valid session and
+turn ID are still required. Replaying a saved turn does not create another note.
+
+During authorised recovery, include the original `cwd` and supply
+`expected_workspace_root_id` as the verified workspace GUID, or explicit JSON
+`null` for a verified unregistered directory. This field checks the resolved
+scope and cannot override it. Mismatched, ambiguous, invalid and deleting
+workspaces are rejected. Ordinary Stop events omit the field.
+
+Older captures and captures without a registered working directory
 remain available through global search. The automatic `UserPromptSubmit`
 hook continues to retrieve published workspace passages.
 

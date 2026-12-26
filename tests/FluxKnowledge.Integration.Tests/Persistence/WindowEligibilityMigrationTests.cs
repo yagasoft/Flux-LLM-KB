@@ -73,6 +73,8 @@ public sealed class WindowEligibilityMigrationTests(NativeSqlServerFixture fixtu
         var migrations=db.Database.GetMigrations().ToArray();
         var position=Array.FindIndex(migrations,value => value.EndsWith("_PersistPassageWindowEligibility",StringComparison.Ordinal));
         Assert.True(position>0);
+        var targetPosition = Array.IndexOf(migrations, "20261119201434_AddGpuModelResidencies");
+        Assert.Equal(83, targetPosition);
         var area=Path.Combine(@"I:\Codex Workspaces\Staging\FluxKnowledge","WindowEligibilitySql-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(area);
         try
@@ -88,7 +90,7 @@ public sealed class WindowEligibilityMigrationTests(NativeSqlServerFixture fixtu
             using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(3));
             try{await process.WaitForExitAsync(deadline.Token);}catch{process.Kill(true);await process.WaitForExitAsync();throw;}
             Assert.True(process.ExitCode==0,await output+await errors);
-            Assert.Equal(migrations, (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+            Assert.Equal(migrations[..(targetPosition + 1)], (await db.Database.GetAppliedMigrationsAsync()).ToArray());
             Assert.Equal(artifacts,await db.Artifacts.OrderBy(value => value.Id).Select(value => new {value.Id,value.ContentHash,value.SearchText}).ToArrayAsync());
             Assert.Equal(chunks,await db.TextChunks.OrderBy(value => value.Id).Select(value => new {value.Id,value.ArtifactId,value.Content,value.ContentHash}).ToArrayAsync());
             Assert.Equal(vectors,await db.Vectors.OrderBy(value => value.VectorId).Select(value => new {value.VectorId,value.TextChunkId,value.PayloadChecksum}).ToArrayAsync());

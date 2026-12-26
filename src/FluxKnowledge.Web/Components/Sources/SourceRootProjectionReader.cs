@@ -834,10 +834,13 @@ public sealed class SourceRootProjectionReader(
         }
 
         var currentOwners = CurrentFileRevisions(context).Where(owner => rootIds.Contains(owner.SourceRootId));
+        // Both queries bind the activity to the current owner revision. Manual
+        // recovery evidence belongs only to document inputs, excluded above.
+        var ownerActivities = SqlCurrentSourceActivities.QueryWithoutDocumentInputs(context);
         var noContent = await (
                 from branch in context.SourceProcessorBranches.AsNoTracking()
                 join owner in currentOwners on branch.SourceRevisionId equals owner.Id
-                join ownerActivity in SqlCurrentSourceActivities.Query(context) on branch.SourceActivityId equals ownerActivity.Id
+                join ownerActivity in ownerActivities on branch.SourceActivityId equals ownerActivity.Id
                 join member in context.SourceProcessorBranchMembers.AsNoTracking() on branch.Id equals member.BranchId
                 where rootIds.Contains(owner.SourceRootId) && owner.SuppressedAtUtc == null &&
                       branch.State == (int)RetainedProcessorBranchState.Completed && branch.CompletedMemberCount == 0 &&
@@ -953,7 +956,7 @@ public sealed class SourceRootProjectionReader(
         var incompleteBranches = await (
                 from branch in context.SourceProcessorBranches.AsNoTracking()
                 join owner in currentOwners on branch.SourceRevisionId equals owner.Id
-                join ownerActivity in SqlCurrentSourceActivities.Query(context) on branch.SourceActivityId equals ownerActivity.Id
+                join ownerActivity in ownerActivities on branch.SourceActivityId equals ownerActivity.Id
                 where rootIds.Contains(owner.SourceRootId) && owner.SuppressedAtUtc == null &&
                       (branch.State != (int)RetainedProcessorBranchState.Completed ||
                        ((branch.ProcessorVersion == MediaMetadataRetainedProcessor.Capability.ProcessorVersion &&

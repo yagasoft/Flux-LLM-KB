@@ -20,6 +20,7 @@ $candidate=$updater.Find({param($node) $node -is [Management.Automation.Language
 [void](Get-SourceDeletionCleanupCandidateDatabase -Root $SourceRoot -MigrationMode $false -ReadState {Get-SourceDeletionCleanupDatabaseState -ConnectionString $target.ConnectionString})
 $actualSchema=Get-SegmentedIndexDatabaseState -ConnectionString $target.ConnectionString
 $journalSchema=@($actualSchema.History|Where-Object {$_ -cin (Get-SourceJournalMigrationContract).Migrations}).Count -gt 0
+$lifecycleSchema=$journalSchema -and $actualSchema.History[-1] -ceq (Get-SourceLifecycleMigrationContract).Target
 foreach ($drift in @('unknown-successor','duplicate-successor','changed-index-schema')) {
     $changed=$actualSchema.PSObject.Copy()
     switch ($drift) {
@@ -39,7 +40,9 @@ foreach ($drift in @('unknown-successor','duplicate-successor','changed-index-sc
         $refused=$failure -match '^(index-schema-reconciliation-required|journal-schema-partial-or-unreviewed-state-retain-hold|journal-schema-baseline-history-changed)' -or
             $failure -ceq 'journal-schema-unrecorded-vector-metadata-index' -or
             ($journalSchema -and $drift -cin @('unknown-successor','duplicate-successor') -and
-                $failure -ceq 'journal-schema-unrecorded-window-schema')
+                $failure -ceq 'journal-schema-unrecorded-window-schema') -or
+            ($lifecycleSchema -and $drift -cin @('unknown-successor','duplicate-successor') -and
+                $failure -ceq 'source-lifecycle-migration-history-invalid')
     }
     if (!$refused) {
         if ($null -ne $failure) { throw ('Unexpected index admission refusal for '+$drift+': '+$failure) }
@@ -47,11 +50,12 @@ foreach ($drift in @('unknown-successor','duplicate-successor','changed-index-sc
     }
 }
 if($journalSchema) {
+    $expectedRefusal=if($lifecycleSchema){'source-lifecycle-successor-shape-invalid'}else{'journal-schema-partial-or-unreviewed-state-retain-hold'}
     [void](Sql 'ALTER TABLE dbo.SourceVolumeJournalCheckpoints ADD UnreviewedOfflineBinding bit NULL;')
     try {
         $refused=$false
         try { Get-OfflineCodeDatabaseBinding | Out-Null }
-        catch { if($_.Exception.Message -cne 'journal-schema-partial-or-unreviewed-state-retain-hold'){throw};$refused=$true }
+        catch { if($_.Exception.Message -cne $expectedRefusal){throw};$refused=$true }
         if(!$refused){throw 'Offline binding accepted actual journal schema drift.'}
     } finally {[void](Sql 'ALTER TABLE dbo.SourceVolumeJournalCheckpoints DROP COLUMN UnreviewedOfflineBinding;')}
 }
