@@ -37,7 +37,7 @@ public static class NativeV1Endpoints
             using var document = await ReadBodyAsync(request, cancellationToken).ConfigureAwait(false);
             var arguments = document.RootElement;
             var result = await facade.ExecuteQueryAsync(Family(toolName), mapper.MapQuery(toolName, arguments), cancellationToken).ConfigureAwait(false);
-            return NativeResult(McpResultFactory.NativeSuccess(result), maximumBytes: toolName is "corpus.search" or "corpus.read" ? 256 * 1024 : NativeV1ContractLimits.MaximumResponseBytes);
+            return NativeResult(McpResultFactory.NativeSuccess(mapper.Project(toolName, arguments, result)), maximumBytes: toolName is "corpus.search" or "corpus.read" ? 256 * 1024 : NativeV1ContractLimits.MaximumResponseBytes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception) { return Failure(exception); }
@@ -47,8 +47,9 @@ public static class NativeV1Endpoints
     {
         try
         {
-            var result = await facade.ExecuteQueryAsync("operations.status", mapper.MapQuery("operations.status", mapper.FromQuery(request.Query)), cancellationToken).ConfigureAwait(false);
-            return NativeResult(McpResultFactory.NativeSuccess(result));
+            var arguments = mapper.FromQuery(request.Query);
+            var result = await facade.ExecuteQueryAsync("operations.status", mapper.MapQuery("operations.status", arguments), cancellationToken).ConfigureAwait(false);
+            return NativeResult(McpResultFactory.NativeSuccess(mapper.Project("operations.status", arguments, result)));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception) { return Failure(exception); }

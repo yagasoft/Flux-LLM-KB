@@ -102,7 +102,7 @@ public sealed partial class HybridPassageRetrievalEngine
             phaseStarted = _clock.GetTimestamp();
             await RequireReadable();
             var response = await AssembleAsync(query, scope, request.Limit, ranked, "ready", lease.Generation.Id,
-                ["quality-diagnostic"], plan.DisclosureCandidates.Count, ct);
+                ["quality-diagnostic"], plan.DisclosureCandidates.Count, ct, request.PassageCharacters);
             await RequireReadable();
             var assemblyMs = _clock.GetElapsedTime(phaseStarted).TotalMilliseconds;
             return new(response, safeLexical.Concat(safeBaseline).Select(p => p.ChunkId).Distinct().ToArray(),

@@ -15,6 +15,7 @@ checkout for a worktree or infer a directory from a project display name.
 
 1. Call `mcp__fluxknowledge__corpus_search` with `scope="workspace"`, the exact
    `cwd`, `root_id=null`, `limit=5`, and a focused query for status and decisions.
+   Set detail="full" for searches and reads so revision checks are available.
    Use the user's language and focus when choosing terms.
 2. Keep the returned `resolvedScope` canonical directory and root-ID set.
    Every later search must resolve to the same scope. If it changes, stop

@@ -20,8 +20,13 @@ public interface ICodexPromptContextService
 public sealed class CodexPromptContextService(
     ICorpusLexicalRetrievalService retrieval,
     CodexPromptContextOptions? options = null,
-    TimeProvider? timeProvider = null) : ICodexPromptContextService
+    TimeProvider? timeProvider = null,
+    CorpusEvidenceHandles? handles = null) : ICodexPromptContextService
 {
+    private static readonly JsonSerializerOptions PacketJson = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
     private const int MaximumContextCharacters = 4096;
     private const int MaximumReads = 5;
     private const int MaximumRecords = 3;
@@ -96,26 +101,27 @@ public sealed class CodexPromptContextService(
                     !WithinWorkspace(current.SourceIdentity, canonicalCwd)) continue;
                 var bodyIdentity = CodexPromptContextPolicy.NormaliseBodyIdentity(current.Text);
                 if (bodies.Contains(bodyIdentity)) continue;
+                var locations = current.Locations.Where(location => location.Kind != "text-span").ToArray();
+                var reference = handles is null ? current.EvidenceRef : CorpusEvidenceHandles.NewKey();
                 var record = JsonSerializer.Serialize(new
                 {
-                    title = current.Title,
+                    title = current.Title == Path.GetFileName(current.SourceIdentity) ? null : current.Title,
                     source_identity = current.SourceIdentity,
-                    root_id = current.RootId,
-                    owner_source_revision_id = current.OwnerSourceRevisionId,
-                    pipeline_record_id = current.PipelineRecordId,
-                    pipeline_record_revision = current.PipelineRecordRevision,
-                    locations = current.Locations,
+                    locations = locations.Length > 0 ? locations : null,
+                    extraction_method = current.ExtractionMethod,
+                    warnings = current.Warnings.Count > 0 ? current.Warnings : null,
                     cited_start = current.CitedStart,
                     cited_length = current.CitedLength,
-                    evidence_ref = current.EvidenceRef,
+                    evidence_ref = reference,
                     passage = current.Text
-                });
+                }, PacketJson);
                 var length = Preamble.Length + records.Sum(item => item.Length + 1) + record.Length + 1;
                 if (length > MaximumContextCharacters)
                 {
                     overBudget = true;
                     continue;
                 }
+                handles?.Register(reference, current.EvidenceRef);
                 records.Add(record);
                 documentIds.Add(documentId);
                 bodies.Add(bodyIdentity);

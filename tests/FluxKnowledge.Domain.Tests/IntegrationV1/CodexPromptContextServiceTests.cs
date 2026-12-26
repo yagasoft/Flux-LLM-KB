@@ -20,13 +20,18 @@ public sealed class CodexPromptContextServiceTests
     {
         var hit = Hit();
         var retrieval = new RecordingRetrieval([hit], Read(hit));
-        var result = await new CodexPromptContextService(retrieval).BuildAsync(
+        var handles = new CorpusEvidenceHandles();
+        var result = await new CodexPromptContextService(retrieval, handles: handles).BuildAsync(
             "What is the retention window for published records?", Workspace, CancellationToken.None);
 
         Assert.Equal("context-injected", result.ReasonCode);
         Assert.Equal(1, result.InjectedCount);
         Assert.Contains(Passage, result.AdditionalContext, StringComparison.Ordinal);
-        Assert.Contains("evidence_ref", result.AdditionalContext, StringComparison.Ordinal);
+        using var record = JsonDocument.Parse(result.AdditionalContext!.Split('\n')[1]);
+        var key = record.RootElement.GetProperty("evidence_ref").GetString()!;
+        Assert.Equal(hit.EvidenceRef, handles.Resolve(key));
+        Assert.DoesNotContain("pipeline_record", result.AdditionalContext, StringComparison.Ordinal);
+        Assert.DoesNotContain("owner_source", result.AdditionalContext, StringComparison.Ordinal);
         Assert.Equal("workspace", retrieval.Requests.Single().Scope);
         Assert.Equal(Workspace, retrieval.Requests.Single().Cwd);
         Assert.Equal(10, retrieval.Requests.Single().Limit);
@@ -54,7 +59,8 @@ public sealed class CodexPromptContextServiceTests
     {
         var hit = Hit();
         var retrieval = new RecordingRetrieval([hit], Read(hit) with { Text = "Changed retained text" });
-        var result = await new CodexPromptContextService(retrieval).BuildAsync(
+        var handles = new CorpusEvidenceHandles();
+        var result = await new CodexPromptContextService(retrieval, handles: handles).BuildAsync(
             "What is the retention window for published records?", Workspace, CancellationToken.None);
 
         Assert.Equal("evidence-unavailable", result.ReasonCode);

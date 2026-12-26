@@ -172,7 +172,7 @@ public static class NativeV1Command
     private static string StatusPath(JsonObject body)
     {
         var pairs = new List<string>();
-        foreach (var name in new[] { "view", "root_id", "job_id", "limit" })
+        foreach (var name in new[] { "view", "root_id", "job_id", "limit", "detail" })
         {
             if (body[name] is not JsonValue value || !value.TryGetValue<object?>(out var text) || text is null) continue;
             pairs.Add($"{name}={Uri.EscapeDataString(Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture)!)}");

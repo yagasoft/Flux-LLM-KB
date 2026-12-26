@@ -659,6 +659,9 @@ proxies and redirects; public responses are bounded and secret-filtered.
 
 [Scoped corpus search and cited passage reading](design/corpus-retrieval.md)
 provide published-text search and bounded cited reads through MCP, REST and CLI.
+[Compact native responses](design/compact-native-responses.md) describe the default
+short-lived evidence handles, optional search budgets and full compatibility mode.
+Read clients that persist references or compare revisions should request full detail.
 SQL Full-Text remains the lexical index. The learned BGE passage path is active
 in the installed app and has passed the scoped English staging acceptance
 recorded below. The earlier BGE-M3 ONNX pilot evaluated different windows and

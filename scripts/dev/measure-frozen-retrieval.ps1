@@ -12,7 +12,7 @@ $stop=[Collections.Concurrent.ConcurrentDictionary[string,string]]::new()
 $observations=foreach($round in 1..$workload.execution.rounds) {
  $cases | ForEach-Object -Parallel {
   $case=$_; $caseRound=$using:round; $root=$using:OutputRoot; $spec=$using:workload
-  $body=@{query=$case.query;limit=10;scope=$case.scope}
+  $body=@{query=$case.query;limit=10;scope=$case.scope;detail='full'}
   if($case.scope -eq 'root') {$body.root_id=$spec.root_id} else {$body.cwd=$case.cwd}
   $trace=[guid]::NewGuid().ToString('N');$span=[guid]::NewGuid().ToString('N').Substring(0,16)
   $timer=[Diagnostics.Stopwatch]::new();$envelope=$null;$status=$null;$errorCode=$null;$elapsed=$null;$executed=$false

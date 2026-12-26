@@ -23,44 +23,44 @@ public sealed class NativeV1McpTools
     }
 
     [McpServerTool(Name = "knowledge.search")]
-    [Description("Search retained native knowledge. Supply cwd to search only saved Codex replies in that registered workspace.")]
-    public Task<CallToolResult> KnowledgeSearch(string query, int limit, CancellationToken cancellationToken = default, string? cwd = null) =>
-        QueryAsync("knowledge.search", new { query, limit, cwd }, cancellationToken);
+    [Description("Search retained native knowledge. Supply cwd to search only saved Codex replies in that registered workspace. Detail: compact, standard or full.")]
+    public Task<CallToolResult> KnowledgeSearch(string query, int limit, CancellationToken cancellationToken = default, string? cwd = null, string detail = "compact") =>
+        QueryAsync("knowledge.search", new { query, limit, cwd, detail }, cancellationToken);
 
     [McpServerTool(Name = "knowledge.graph")]
-    [Description("Traverse bounded native knowledge relationships.")]
-    public Task<CallToolResult> KnowledgeGraph(string node, int max_depth, int max_results, CancellationToken cancellationToken = default) =>
-        QueryAsync("knowledge.graph", new { node, max_depth, max_results }, cancellationToken);
+    [Description("Traverse bounded native knowledge relationships. Detail: compact, standard or full.")]
+    public Task<CallToolResult> KnowledgeGraph(string node, int max_depth, int max_results, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("knowledge.graph", new { node, max_depth, max_results, detail }, cancellationToken);
 
     [McpServerTool(Name = "code.query")]
-    [Description("Read bounded native retained-code projections.")]
-    public Task<CallToolResult> CodeQuery(string view, string? query, string? branch_id, int limit, string? cursor, CancellationToken cancellationToken = default) =>
-        QueryAsync("code.query", new { view, query, branch_id, limit, cursor }, cancellationToken);
+    [Description("Read bounded native retained-code projections. Detail: compact, standard or full.")]
+    public Task<CallToolResult> CodeQuery(string view, string? query, string? branch_id, int limit, string? cursor, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("code.query", new { view, query, branch_id, limit, cursor, detail }, cancellationToken);
 
     [McpServerTool(Name = "corpus.query")]
-    [Description("Read bounded native corpus projections.")]
-    public Task<CallToolResult> CorpusQuery(string view, string? root_id, string? branch_id, string? job_id, int limit, string? cursor, CancellationToken cancellationToken = default) =>
-        QueryAsync("corpus.query", new { view, root_id, branch_id, job_id, limit, cursor }, cancellationToken);
+    [Description("Read bounded native corpus projections. Detail: compact, standard or full.")]
+    public Task<CallToolResult> CorpusQuery(string view, string? root_id, string? branch_id, string? job_id, int limit, string? cursor, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("corpus.query", new { view, root_id, branch_id, job_id, limit, cursor, detail }, cancellationToken);
 
     [McpServerTool(Name = "corpus.search")]
-    [Description("Search published retained text using indexed keywords and semantic meaning. Set match_mode to literal for exact, case-sensitive body substrings with no semantic search. All modes return current citations.")]
-    public Task<CallToolResult> CorpusSearch(string query, int limit = 10, string scope = "all", string? root_id = null, string? cwd = null, CancellationToken cancellationToken = default, string match_mode = "keyword") =>
-        QueryAsync("corpus.search", new { query, limit, scope, root_id, cwd, match_mode }, cancellationToken);
+    [Description("Search published retained text using indexed keywords and semantic meaning. Set match_mode to literal for exact, case-sensitive body substrings with no semantic search. All modes return current citations. Compact refs expire after 30 min or earlier on eviction/restart. Use detail full for durable refs, standard for ranking. Optional passage_characters 16-1024 and max_response_bytes 512-262144.")]
+    public Task<CallToolResult> CorpusSearch(string query, int limit = 10, string scope = "all", string? root_id = null, string? cwd = null, CancellationToken cancellationToken = default, string match_mode = "keyword", string detail = "compact", int? passage_characters = null, int? max_response_bytes = null) =>
+        QueryAsync("corpus.search", new { query, limit, scope, root_id, cwd, match_mode, detail, passage_characters, max_response_bytes }, cancellationToken);
 
     [McpServerTool(Name = "corpus.read")]
-    [Description("Read bounded retained context for a current corpus evidence reference.")]
-    public Task<CallToolResult> CorpusRead(string evidence_ref, int context_characters = 1024, CancellationToken cancellationToken = default) =>
-        QueryAsync("corpus.read", new { evidence_ref, context_characters }, cancellationToken);
+    [Description("Read bounded retained context for a current corpus evidence reference. Detail: compact, standard or full.")]
+    public Task<CallToolResult> CorpusRead(string evidence_ref, int context_characters = 1024, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("corpus.read", new { evidence_ref, context_characters, detail }, cancellationToken);
 
     [McpServerTool(Name = "operations.status")]
-    [Description("Read a closed native operations status view.")]
-    public Task<CallToolResult> OperationsStatus(string view, string? root_id, string? job_id, int limit, CancellationToken cancellationToken = default) =>
-        QueryAsync("operations.status", new { view, root_id, job_id, limit }, cancellationToken);
+    [Description("Read a closed native operations status view. Detail: compact, standard or full.")]
+    public Task<CallToolResult> OperationsStatus(string view, string? root_id, string? job_id, int limit, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("operations.status", new { view, root_id, job_id, limit, detail }, cancellationToken);
 
     [McpServerTool(Name = "operations.audit")]
-    [Description("Read bounded immutable native audit evidence.")]
-    public Task<CallToolResult> OperationsAudit(string view, string? root_id, string? job_id, int limit, string? cursor, CancellationToken cancellationToken = default) =>
-        QueryAsync("operations.audit", new { view, root_id, job_id, limit, cursor }, cancellationToken);
+    [Description("Read bounded immutable native audit evidence. Detail: compact, standard or full.")]
+    public Task<CallToolResult> OperationsAudit(string view, string? root_id, string? job_id, int limit, string? cursor, CancellationToken cancellationToken = default, string detail = "compact") =>
+        QueryAsync("operations.audit", new { view, root_id, job_id, limit, cursor, detail }, cancellationToken);
 
     [McpServerTool(Name = "knowledge.write")]
     [Description("Preview or commit a closed native knowledge mutation.")]
@@ -84,13 +84,14 @@ public sealed class NativeV1McpTools
     {
         try
         {
-            var request = _mapper.MapQuery(toolName, JsonSerializer.SerializeToElement(arguments));
+            var input = JsonSerializer.SerializeToElement(arguments);
+            var request = _mapper.MapQuery(toolName, input);
             var execution = await _retryExecutor.ExecuteAsync(
                 toolName,
                 token => _facade.ExecuteQueryAsync(Family(toolName), request, token).AsTask(),
                 cancellationToken).ConfigureAwait(false);
             return McpResultFactory.NativeJson(execution.Succeeded
-                ? McpResultFactory.NativeSuccess(execution.Value!)
+                ? McpResultFactory.NativeSuccess(_mapper.Project(toolName, input, execution.Value!))
                 : McpResultFactory.NativeFailure(execution.Failure!),
                 IsBoundedCorpusQuery(toolName) ? 256 * 1024 : NativeV1ContractLimits.MaximumResponseBytes);
         }

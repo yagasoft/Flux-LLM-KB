@@ -11,12 +11,14 @@ using Microsoft.AspNetCore.Http;
 namespace FluxKnowledge.Web.NativeV1;
 
 /// <summary>Maps the deliberately small native v1 wire contract to Application-owned requests.</summary>
-public sealed class NativeV1RequestMapper
+public sealed partial class NativeV1RequestMapper(CorpusEvidenceHandles? handles = null)
 {
+    private readonly CorpusEvidenceHandles _handles = handles ?? new();
 
     public object MapQuery(string toolName, JsonElement arguments)
     {
         var input = Input(arguments);
+        _ = Detail(input);
         return toolName switch
         {
             "knowledge.search" => new NativeKnowledgeQuery(NativeV1ContractLimits.CanonicalizeKnowledgeQuery(QueryString(input, "query")), Limit(input), OptionalString(input, "cwd")),
@@ -62,6 +64,7 @@ public sealed class NativeV1RequestMapper
         return JsonSerializer.SerializeToElement(new
         {
             view = query["view"].ToString(),
+            detail = query.ContainsKey("detail") ? query["detail"].ToString() : null,
             root_id = NullIfEmpty(query["root_id"].ToString()),
             job_id = NullIfEmpty(query["job_id"].ToString()),
             limit
@@ -121,7 +124,7 @@ public sealed class NativeV1RequestMapper
     {
         foreach (var property in input.EnumerateObject())
         {
-            if (property.Name is not ("query" or "limit" or "scope" or "root_id" or "cwd" or "match_mode"))
+            if (property.Name is not ("query" or "limit" or "scope" or "root_id" or "cwd" or "match_mode" or "detail" or "passage_characters" or "max_response_bytes"))
                 throw new NativeOperationException("invalid-request");
         }
 
@@ -146,14 +149,32 @@ public sealed class NativeV1RequestMapper
             scope == "workspace" && (rootId.HasValue || string.IsNullOrWhiteSpace(cwd)))
             throw new NativeOperationException("invalid-request");
 
-        return new CorpusSearchRequest(query!, limit, scope, rootId, cwd, matchMode);
+        var passage = OptionalBound(input, "passage_characters", 16, 1024) ?? 1024;
+        _ = OptionalBound(input, "max_response_bytes", 512, 256 * 1024);
+        return new CorpusSearchRequest(query!, limit, scope, rootId, cwd, matchMode, passage);
     }
 
-    private static CorpusReadRequest CorpusRead(JsonElement input)
+    private static int? OptionalBound(JsonElement input, string name, int minimum, int maximum)
+    {
+        if (!input.TryGetProperty(name, out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var number) || number < minimum || number > maximum)
+            throw new NativeOperationException("invalid-request");
+        return number;
+    }
+
+    private static string Detail(JsonElement input) => OptionalString(input, "detail") switch
+    {
+        null or "compact" => "compact",
+        "standard" => "standard",
+        "full" => "full",
+        _ => throw new NativeOperationException("invalid-request")
+    };
+
+    private CorpusReadRequest CorpusRead(JsonElement input)
     {
         foreach (var property in input.EnumerateObject())
         {
-            if (property.Name is not ("evidence_ref" or "context_characters"))
+            if (property.Name is not ("evidence_ref" or "context_characters" or "detail"))
                 throw new NativeOperationException("invalid-request");
         }
 
@@ -162,10 +183,10 @@ public sealed class NativeV1RequestMapper
         var contextCharacters = 1024;
         if (input.TryGetProperty("context_characters", out var context))
         {
-            if (!context.TryGetInt32(out contextCharacters) || contextCharacters is < 0 or > 4096)
+            if (context.ValueKind != JsonValueKind.Number || !context.TryGetInt32(out contextCharacters) || contextCharacters is < 0 or > 4096)
                 throw new NativeOperationException("invalid-request");
         }
-        return new CorpusReadRequest(evidenceRef, contextCharacters);
+        return new CorpusReadRequest(_handles.Resolve(evidenceRef), contextCharacters);
     }
 
     private static int RequiredInt(JsonElement input, string property, int minimum, int maximum)

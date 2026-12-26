@@ -59,7 +59,7 @@ foreach ($case in $spec.cases) {
         $anchor = $repositoryPrefix + $case.anchor_path.Replace('/', '\')
         $anchorHits = @($hits | Where-Object sourceIdentity -CEQ $anchor)
         $selected = if ($anchorHits.Count) { $anchorHits[0] } else { $hits[0] }
-        $body = @{evidence_ref=$selected.evidenceRef;context_characters=0} | ConvertTo-Json -Compress
+        $body = @{evidence_ref=$selected.evidenceRef;context_characters=0;detail='full'} | ConvertTo-Json -Compress
         $response = Invoke-WebRequest -Uri ($SiteUrl.TrimEnd('/') + '/api/v1/corpus/read') -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 30
         $readEnvelope = $response.Content | ConvertFrom-Json
         $response.Content | Set-Content -LiteralPath (Join-Path $OutputRoot ($case.id + '-' + $round + '-read.json')) -Encoding utf8

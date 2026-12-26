@@ -35,7 +35,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
     {
         if (string.IsNullOrWhiteSpace(query) || query.Length > 2048 || limit is < 1 or > 50)
             throw new NativeOperationException("invalid-request");
-        return RunBoundedAsync(query, limit, "keyword",
+        return RunBoundedAsync(query, limit, "keyword", 1024,
             _ => ValueTask.FromResult<ResolvedCorpusScope?>(scope), cancellationToken);
     }
 
@@ -44,17 +44,17 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
         ArgumentNullException.ThrowIfNull(request);
         var query = request.MatchMode == "literal" ? request.Query : request.Query?.Trim().Normalize(NormalizationForm.FormC);
         if (string.IsNullOrWhiteSpace(query) || query.Length > 2048 || request.Limit is < 1 or > 50 ||
-            request.MatchMode is not ("keyword" or "literal") ||
+            request.PassageCharacters is < 16 or > 1024 || request.MatchMode is not ("keyword" or "literal") ||
             request.Scope is not ("all" or "root" or "workspace") ||
             request.Scope == "all" && (request.RootId.HasValue || request.Cwd is not null) ||
             request.Scope == "root" && (!request.RootId.HasValue || request.Cwd is not null) ||
             request.Scope == "workspace" && (request.RootId.HasValue || string.IsNullOrWhiteSpace(request.Cwd)))
             throw new NativeOperationException("invalid-request");
-        return RunBoundedAsync(query, request.Limit, request.MatchMode,
+        return RunBoundedAsync(query, request.Limit, request.MatchMode, request.PassageCharacters,
             ct => reader.ResolveScopeAsync(request.Scope, request.RootId, request.Cwd, ct), cancellationToken);
     }
 
-    private async ValueTask<CorpusSearchResponse> RunBoundedAsync(string query, int limit, string matchMode,
+    private async ValueTask<CorpusSearchResponse> RunBoundedAsync(string query, int limit, string matchMode, int passageCharacters,
         Func<CancellationToken, ValueTask<ResolvedCorpusScope?>> resolveScope, CancellationToken callerToken)
     {
         callerToken.ThrowIfCancellationRequested();
@@ -75,7 +75,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
         var semanticDeadline = new CancellationTokenSource(_searchTimeout - TimeSpan.FromSeconds(5), _clock);
         var semanticBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, semanticDeadline.Token);
         Task<CorpusSearchResponse>? semanticWork = null;
-        var work = SearchCoreAsync(query, limit, matchMode, resolveScope, task => Volatile.Write(ref semanticWork, task),
+        var work = SearchCoreAsync(query, limit, matchMode, passageCharacters, resolveScope, task => Volatile.Write(ref semanticWork, task),
             traceId, spanId, searchId, ReportPhase, budget.Token, semanticBudget.Token).AsTask();
         try { return returned = await work.WaitAsync(_searchTimeout, _clock, callerToken).ConfigureAwait(false); }
         catch (Exception exception) when (!callerToken.IsCancellationRequested &&
@@ -107,7 +107,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
         finally { foreach (var source in sources) source.Dispose(); }
     }
 
-    private async ValueTask<CorpusSearchResponse> SearchCoreAsync(string query, int limit, string matchMode,
+    private async ValueTask<CorpusSearchResponse> SearchCoreAsync(string query, int limit, string matchMode, int passageCharacters,
         Func<CancellationToken, ValueTask<ResolvedCorpusScope?>> resolveScope, Action<Task<CorpusSearchResponse>> semanticStarted,
         string traceId, string spanId, string searchId, Action<string, string> reportPhase,
         CancellationToken cancellationToken, CancellationToken semanticToken)
@@ -131,7 +131,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
             var warnings = new List<string>();
             if (literal.Count == PassageRanking.ChannelBudget) warnings.Add("candidate-budget-reached");
             return await AssembleAsync(query, scope, limit, ordered, "not-requested", null, warnings,
-                eligible.Length, cancellationToken, literal: true).ConfigureAwait(false);
+                eligible.Length, cancellationToken, passageCharacters, literal: true).ConfigureAwait(false);
         }
         reportPhase("lexical-readiness", "begin");
         var readiness = await reader.GetLexicalReadinessAsync(cancellationToken).ConfigureAwait(false);
@@ -277,7 +277,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
                 }
                 reportPhase("cited-readback", "begin");
                 var response = await AssembleAsync(query, scope, limit, ranked, "ready", lease.Generation.Id,
-                    warnings, candidateCount, workToken).ConfigureAwait(false);
+                    warnings, candidateCount, workToken, passageCharacters).ConfigureAwait(false);
                 if (!await lease.IsReadableAsync(workToken).ConfigureAwait(false))
                 {
                     reportPhase("generation-current-before-return", "refused");
@@ -315,7 +315,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
         var fallbackWarnings = BaseWarnings(readiness, fallback.Count, 0);
         fallbackWarnings.Add("semantic:" + status);
         return await AssembleAsync(query, scope, limit, fallbackRanking, status, null,
-            fallbackWarnings, fallbackCandidateCount, cancellationToken).ConfigureAwait(false);
+            fallbackWarnings, fallbackCandidateCount, cancellationToken, passageCharacters).ConfigureAwait(false);
     }
 
     private async ValueTask<T> RunModelAsync<T>(
@@ -439,7 +439,7 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
 
     private async ValueTask<CorpusSearchResponse> AssembleAsync(string query, ResolvedCorpusScope scope, int limit,
         IReadOnlyList<RankedPassage> shortlist, string semanticStatus, Guid? generation,
-        List<string> warnings, int candidateCount, CancellationToken cancellationToken, bool literal = false)
+        List<string> warnings, int candidateCount, CancellationToken cancellationToken, int passageCharacters, bool literal = false)
     {
         var hits = new List<CorpusSearchHit>(limit);
         var bindings = new List<CorpusEvidenceBinding>(limit);
@@ -457,14 +457,24 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
                 var document = PassageRanking.DocumentIdentity(passage);
                 if (perDocument.GetValueOrDefault(document) >= 2 || PassageRanking.IsNearDuplicate(passage, accepted)) continue;
                 var binding = BindingFor(passage);
+                var clipped = binding.CitedLength > passageCharacters;
+                var expected = passage.Content;
+                if (clipped)
+                {
+                    var span = CorpusRetrievalService.Excerpt(passage.Content, query, passageCharacters);
+                    binding = binding with { CitedStart = passage.StartOffset + span.Offset, CitedLength = span.Length };
+                    expected = passage.Content.Substring(span.Offset, span.Length);
+                }
                 var current = await reader.ReadAsync(binding, 0, cancellationToken).ConfigureAwait(false);
                 if (current is null || !Safe(current.Candidate, scope) ||
                     !PassageRanking.SamePassage(current.Candidate, passage) ||
-                    current.Text != passage.Content || current.StartOffset != passage.StartOffset || current.DisclosureText is null ||
+                    current.DisclosureText is null ||
+                    (clipped && !CorpusRetrievalService.CanReturnExcerpt(current, binding, expected, disclosure, warnings)) ||
+                    current.Text != expected || current.StartOffset != binding.CitedStart ||
                     disclosure.EvaluateCodeGuard(current.DisclosureText, LocalDisclosureKind.RetainedDetail,
                         current.GuardProof, current.StartOffset, current.Text.Length).Withheld ||
                     !NativeV1EnvelopeProtector.CanDiscloseResult(JsonSerializer.SerializeToElement(current.DisclosureText))) continue;
-                var citation = CorpusCitationMapper.Map(current.DocumentMetadataJson, passage.StartOffset, passage.Length, passage.SourceIdentity);
+                var citation = CorpusCitationMapper.Map(current.DocumentMetadataJson, binding.CitedStart, binding.CitedLength, passage.SourceIdentity);
                 var explanation = new List<string>();
                 if (ranked.ExactBodyMatch) explanation.Add("exact:ordinal");
                 if (ranked.LexicalRank.HasValue) explanation.Add(passage.Content.Contains(query, StringComparison.Ordinal)
@@ -473,10 +483,11 @@ public sealed partial class HybridPassageRetrievalEngine(ICorpusRetrievalReader 
                 if (ranked.SourceDirectedRank.HasValue) explanation.Add("semantic:source-directed");
                 if (!literal) explanation.Add("fusion:rrf");
                 if (ranked.RerankerScore.HasValue) explanation.Add("rerank:trained");
+                if (clipped) explanation.Add("passage-bounded");
                 explanation.AddRange(citation.Warnings);
                 var hit = new CorpusSearchHit(evidence.Encode(binding), passage.SourceIdentity, passage.RootId, passage.OwnerSourceRevisionId,
                     passage.PipelineRecordId, passage.PipelineRecordRevision, Path.GetFileName(passage.SourceIdentity), passage.ChunkId,
-                    passage.ChunkHash, passage.StartOffset, passage.Length, passage.Content, citation.Locations,
+                    passage.ChunkHash, binding.CitedStart, binding.CitedLength, current.Text, citation.Locations,
                     passage.OriginKind == 3 ? "metadata" : citation.ExtractionMethod, explanation);
                 if (!NativeV1EnvelopeProtector.CanDiscloseResult(JsonSerializer.SerializeToElement(hit))) continue;
                 hits.Add(hit); bindings.Add(binding); accepted.Add(passage); perDocument[document] = perDocument.GetValueOrDefault(document) + 1;

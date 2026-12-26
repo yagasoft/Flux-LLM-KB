@@ -19,7 +19,8 @@ public sealed record CorpusSearchRequest(
     string Scope,
     Guid? RootId,
     string? Cwd,
-    string MatchMode = "keyword");
+    string MatchMode = "keyword",
+    int PassageCharacters = 1024);
 
 public sealed record CorpusReadRequest(string EvidenceRef, int ContextCharacters);
 

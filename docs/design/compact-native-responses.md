@@ -1,0 +1,19 @@
+# Compact native responses
+
+A caller needs to identify a passage, read more and detect incomplete results. The compact default preserves those actions. Use standard for context about retrieval and full for verification, durable citations and the previous wire contract. Keeping long references by default spends most of the available savings. Omitting references costs another search and can select different evidence.
+
+## Contract
+
+All eight native query tools, their REST endpoints and CLI JSON accept optional `detail` with values `compact`, `standard` and `full`. The five envelope keys, failures, writes, confirmation and pagination contracts stay intact. Compact and standard omit nulls and empty optional collections. Empty results and page items still mean an empty answer. Full preserves previous response fields. Clients relying on those fields should explicitly select full.
+
+* Corpus search keeps exact passages, offsets, sourceIdentity, meaningful locations, warnings, retrieval status and resolvedScope. Compact uses paths relative to resolvedScope.canonicalCwd only inside that workspace. Standard includes absolute paths, title, root and rank explanation. Read returns absolute sourceIdentity, text, cited span, returned span and contextBounded. Metadata-only and OCR evidence stay labelled. Full adds all revision, chunk and generation data.
+* Compact and standard evidenceRef values are random process-local handles to protected references. Use corpus.read with evidence_ref within 30 minutes on the same server. The oldest handles can be evicted after 8,192 entries. After recycle, expiry or eviction, repeat the search on evidence-stale. Full uses the original protected format and also accepts a current short handle on read. Both forms undergo the normal current-source, integrity and disclosure checks. The prompt hook shares the handle store after exact readback.
+* Optional corpus.search passage_characters (16–1024 UTF-16 units) limits each exact, Unicode-safe excerpt. Shortened spans are marked passage-bounded and bound to the displayed text. The server reads shortened spans back before returning them. Unsafe excerpts are skipped with excerpt-withheld. Optional max_response_bytes (512–262144) caps the encoded native search envelope. Lower-ranked hits are dropped whole with response-budget-reached. If even the first hit cannot fit, response-too-large signals the caller to select a shorter passage or larger budget. Neither option changes cursor-backed pages.
+* Compact knowledge.search keeps actionable IDs, content and origin, omitting duplicate titles and source revision. Compact code.query keeps names, signatures, document identity and cursor. Standard preserves extra metadata. Other views keep populated values.
+
+## Implementation and acceptance plan
+
+- Add failing tests for expiry, concurrent resolution, sparse and full output, paths, locations, excerpt integrity, budget boundaries and warnings. Run the affected Web and Domain test filters on cached dependencies.
+- Add the singleton resolver and exact excerpt handling in Application. Share query projection through NativeV1RequestMapper across REST and MCP. Update staging tools, CLI status, prompt packets, verification scripts and consumer guidance.
+- Verify full and compact readback, deletion, literal matching, hook disambiguation, transport discovery, cursor and validation behaviour. Review the diff independently before isolated SQL staging. Use a separate staging database, process and endpoint with synthetic content.
+- Compare the candidate with the live baseline. Review incremental PlanOnly, staging evidence and rollback before Apply. No schema changes. Retain updater recovery payloads. On verification failure use the updater's rollback during apply, or stop for a separately authorised recovery after completion. Validate deployed read-only behaviour and review evidence. Leave branch and worktree intact.

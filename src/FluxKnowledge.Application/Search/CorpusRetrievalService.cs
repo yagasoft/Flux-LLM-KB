@@ -43,6 +43,30 @@ public sealed class CorpusRetrievalService(
         return await SearchModelFreeAsync(request, query, token).ConfigureAwait(false);
     }
 
+    internal static bool CanReturnExcerpt(EligibleContext current, CorpusEvidenceBinding binding,
+        string expected, ILocalPrivateContentDisclosure disclosure, List<string> warnings)
+    {
+        // Even a safe complete passage can become malformed structured data when clipped.
+        if (current.StartOffset == binding.CitedStart && current.Text == expected &&
+            !disclosure.EvaluateCode(current.Text, LocalDisclosureKind.RetainedDetail, current.TextProof).Withheld &&
+            NativeV1EnvelopeProtector.CanDiscloseResult(JsonSerializer.SerializeToElement(current.Text))) return true;
+        if (!warnings.Contains("excerpt-withheld")) warnings.Add("excerpt-withheld");
+        return false;
+    }
+
+    internal static (int Offset, int Length) Excerpt(string text, string query, int maximum)
+    {
+        var match = text.IndexOf(query, StringComparison.Ordinal);
+        if (match < 0) match = text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+        var anchor = match >= 0 ? match : Math.Max(0, FindLexicalAnchor(text, query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+        var margin = match >= 0 ? Math.Max(0, maximum - query.Length) / 2 : maximum / 4;
+        var start = Math.Clamp(anchor - margin, 0, Math.Max(0, text.Length - maximum));
+        if (start > 0 && char.IsLowSurrogate(text[start])) start++;
+        var end = Math.Min(text.Length, start + maximum);
+        if (end < text.Length && char.IsHighSurrogate(text[end - 1])) end--;
+        return (start, end - start);
+    }
+
     public ValueTask<CorpusSearchResponse> SearchLexicalAsync(
         CorpusSearchRequest request, CancellationToken token) =>
         SearchModelFreeAsync(request, ValidateSearchRequest(request), token);
@@ -77,7 +101,7 @@ public sealed class CorpusRetrievalService(
     private static string ValidateSearchRequest(CorpusSearchRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.MatchMode is not ("keyword" or "literal")) throw new NativeOperationException("invalid-request");
+        if (request.PassageCharacters is < 16 or > 1024 || request.MatchMode is not ("keyword" or "literal")) throw new NativeOperationException("invalid-request");
         var query = request.MatchMode == "literal" ? request.Query : request.Query?.Trim().Normalize(NormalizationForm.FormC);
         if (string.IsNullOrWhiteSpace(query) || query.Length > 2048)
             throw new NativeOperationException("invalid-query");
@@ -109,6 +133,7 @@ public sealed class CorpusRetrievalService(
         var lexicalTerms = !literal && candidates.Any(static candidate => candidate.FullTextRank > 0)
             ? await reader.GetLexicalTermsAsync(query, token).ConfigureAwait(false)
             : [];
+        var warnings = new List<string>();
         var hits = new List<CorpusSearchHit>(request.Limit);
         var returnedBindings = new List<CorpusEvidenceBinding>(request.Limit);
         var passagesPerDocument = new Dictionary<(Guid? Owner, Guid UnrootedRecord), int>();
@@ -156,6 +181,15 @@ public sealed class CorpusRetrievalService(
                 candidate.DisclosureProof?.Slice(candidate.StartOffset + localStart, localLength));
             if (source.Withheld || title.Withheld || text.Withheld) continue;
 
+            var clipped = localLength > request.PassageCharacters;
+            if (clipped)
+            {
+                var span = Excerpt(passage, query, request.PassageCharacters);
+                localStart += span.Offset;
+                localLength = span.Length;
+                passage = passage.Substring(span.Offset, localLength);
+            }
+
             var binding = new CorpusEvidenceBinding(
                 2, candidate.RootId, candidate.OwnerSourceRevisionId,
                 Hash(candidate.SourceIdentity), candidate.PipelineRecordId,
@@ -165,6 +199,7 @@ public sealed class CorpusRetrievalService(
             var current = await reader.ReadAsync(binding, 0, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (current is null) continue;
+            if (clipped && !CanReturnExcerpt(current, binding, passage, disclosure, warnings)) continue;
             if (current.DisclosureText is null ||
                 disclosure.EvaluateCodeGuard(current.DisclosureText, LocalDisclosureKind.RetainedDetail,
                     current.GuardProof, current.StartOffset, current.Text.Length).Withheld ||
@@ -176,10 +211,10 @@ public sealed class CorpusRetrievalService(
                 evidenceCodec.Encode(binding), source.Value!, candidate.RootId,
                 candidate.OwnerSourceRevisionId, candidate.PipelineRecordId,
                 candidate.PipelineRecordRevision, title.Value!, candidate.ChunkId,
-                candidate.ChunkHash, binding.CitedStart, localLength, text.Value!,
+                candidate.ChunkHash, binding.CitedStart, localLength, clipped ? current.Text : text.Value!,
                 citation.Locations, candidate.OriginKind == 3 ? "metadata" : citation.ExtractionMethod,
                 [match >= 0 ? "exact:ordinal" : headerMatch && lexicalAnchor < 0 ? "lexical:context-header" : "lexical:full-text",
-                 ..(match >= 0 && query.Length > localLength ? new[] { "passage-bounded" } : []),
+                 ..(clipped || match >= 0 && query.Length > localLength ? new[] { "passage-bounded" } : []),
                  ..citation.Warnings]);
             if (!NativeV1EnvelopeProtector.CanDiscloseResult(JsonSerializer.SerializeToElement(hit))) continue;
             hits.Add(hit);
@@ -187,7 +222,6 @@ public sealed class CorpusRetrievalService(
             passagesPerDocument[documentKey] = passagesPerDocument.GetValueOrDefault(documentKey) + 1;
         }
 
-        var warnings = new List<string>();
         if (literal && returnedBindings.Count > 0)
         {
             var valid = await reader.ValidateCurrentBindingsAsync(returnedBindings, token).ConfigureAwait(false);

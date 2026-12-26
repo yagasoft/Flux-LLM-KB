@@ -81,7 +81,7 @@ public sealed partial class HybridPassageRetrievalEngine
             var warnings = BaseWarnings(readiness, fallback.Count, 0); warnings.Add("semantic:" + status);
             var response = await MeasureAsync("lexical-fallback-readback",() => AssembleAsync(query, scope, request.Limit,
                 PassageRanking.Fuse(query, eligible.Where(p => approved.Contains(p.ChunkId)).ToArray(), []),
-                status, null, warnings, eligible.Length, ct),ms => assemblyMs+=ms).ConfigureAwait(false);
+                status, null, warnings, eligible.Length, ct, request.PassageCharacters),ms => assemblyMs+=ms).ConfigureAwait(false);
             diagnosticOutcome=status;
             returnedResponse=response;
             return new(response, [], [], [], [], [], 0, 0, ranker.RerankerFingerprint,
@@ -173,7 +173,7 @@ public sealed partial class HybridPassageRetrievalEngine
                 {
                     await RequireReadable().ConfigureAwait(false);
                     var assembled=await AssembleAsync(query,scope,request.Limit,ranked,"ready",lease.Generation.Id,
-                        [],plan.DisclosureCandidates.Count,semantic).ConfigureAwait(false);
+                        [],plan.DisclosureCandidates.Count,semantic,request.PassageCharacters).ConfigureAwait(false);
                     await RequireReadable().ConfigureAwait(false);
                     return assembled;
                 },ms => assemblyMs=ms).ConfigureAwait(false);

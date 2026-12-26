@@ -81,7 +81,7 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         app.MapFluxKnowledgeNativeV1();
         await app.StartAsync();
         using var client = app.GetTestClient();
-        using var search = await client.PostAsJsonAsync("/api/v1/corpus/search", new { query = "RepositoryWinner EvidenceMarker", scope = "root", root_id = root, limit = 1 });
+        using var search = await client.PostAsJsonAsync("/api/v1/corpus/search", new { query = "RepositoryWinner EvidenceMarker", detail = "full", scope = "root", root_id = root, limit = 1 });
         Assert.Equal(HttpStatusCode.OK, search.StatusCode);
         using var searchJson = JsonDocument.Parse(await search.Content.ReadAsStringAsync());
         var result = searchJson.RootElement.GetProperty("result");
@@ -90,6 +90,16 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         var hit = Assert.Single(result.GetProperty("results").EnumerateArray());
         Assert.Equal(winning, hit.GetProperty("passage").GetString()!.Trim());
         Assert.Equal(root, hit.GetProperty("rootId").GetGuid());
+        using var shortResponse = await client.PostAsJsonAsync("/api/v1/corpus/search",
+            new { query = "EvidenceMarker", scope = "root", root_id = root, limit = 1, passage_characters = 16 });
+        using var shortJson = JsonDocument.Parse(await shortResponse.Content.ReadAsStringAsync());
+        var excerpt = Assert.Single(shortJson.RootElement.GetProperty("result").GetProperty("results").EnumerateArray());
+        Assert.Contains("EvidenceMarker", excerpt.GetProperty("passage").GetString(), StringComparison.Ordinal);
+        Assert.Equal(16, excerpt.GetProperty("length").GetInt32());
+        using var shortRead = await client.PostAsJsonAsync("/api/v1/corpus/read",
+            new { evidence_ref = excerpt.GetProperty("evidenceRef").GetString(), context_characters = 0 });
+        using var shortBody = JsonDocument.Parse(await shortRead.Content.ReadAsStringAsync());
+        Assert.Equal(excerpt.GetProperty("passage").GetString(), shortBody.RootElement.GetProperty("result").GetProperty("text").GetString());
         var request = new { evidence_ref = hit.GetProperty("evidenceRef").GetString(), context_characters = 0 };
         using var read = await client.PostAsJsonAsync("/api/v1/corpus/read", request);
         Assert.Equal(HttpStatusCode.OK, read.StatusCode);
@@ -185,7 +195,7 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         app.MapFluxKnowledgeNativeV1();
         await app.StartAsync();
         using var client = app.GetTestClient();
-        using var search = await client.PostAsJsonAsync("/api/v1/corpus/search", new { query = "INV-42", scope = "all", limit = 1 });
+        using var search = await client.PostAsJsonAsync("/api/v1/corpus/search", new { query = "INV-42", detail = "full", scope = "all", limit = 1 });
         Assert.Equal(HttpStatusCode.OK, search.StatusCode);
         using var searchJson = JsonDocument.Parse(await search.Content.ReadAsStringAsync());
         var result = searchJson.RootElement.GetProperty("result");
@@ -218,6 +228,23 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
             Assert.Equal(body, mcpReadJson.RootElement.GetProperty("result").GetProperty("text").GetString());
             Assert.True(ann.SearchCalls >= 2);
         }
+    }
+
+    [NativeSqlServerFact]
+    public async Task Shortened_JSON_that_fails_disclosure_is_never_returned_as_readable_evidence()
+    {
+        await using var pipeline = await SqlToUsearchRebuildTests.PipelineEnvironment.CreateAsync(
+            fixture, "Baseline.", new PassageBuilder(new WordTokenizer()));
+        const string json = """{"answer":"abcdefghijklmnopqrstuvwxyz"}""";
+        await pipeline.AddAndPumpAsync(json);
+        await WaitForFullTextAsync(pipeline.Factory);
+        var service = new CorpusRetrievalService(new SqlCorpusRetrievalReader(pipeline.Factory),
+            new CorpusEvidenceCodec(new EphemeralDataProtectionProvider()), new LocalPrivateContentDisclosure(), new(true));
+        var request = new CorpusSearchRequest("answer", 1, "all", null, null, "literal");
+        Assert.Equal(json, Assert.Single((await service.SearchAsync(request, CancellationToken.None)).Results).Passage);
+        var clipped = await service.SearchAsync(request with { PassageCharacters = 16 }, CancellationToken.None);
+        Assert.Empty(clipped.Results);
+        Assert.Contains("excerpt-withheld", clipped.Warnings);
     }
 
     [NativeSqlServerFact]
@@ -291,7 +318,9 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         builder.Services.AddSingleton<NativeV1RequestMapper>();
         builder.Services.AddSingleton<INativeOperationStore>(new SqlNativeOperationStore(factory, TimeProvider.System));
         builder.Services.AddSingleton<ICodexHookAuditWriter>(new SqlCodexHookAuditWriter(factory));
-        builder.Services.AddSingleton<ICodexPromptContextService>(new CodexPromptContextService(service));
+        var handles = new CorpusEvidenceHandles();
+        builder.Services.AddSingleton(handles);
+        builder.Services.AddSingleton<ICodexPromptContextService>(new CodexPromptContextService(service, handles: handles));
         builder.Services.AddSingleton<NativeCodexHookService>();
         await using var app = builder.Build();
         app.Use(async (context, next) =>
@@ -306,13 +335,30 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         using var client = app.GetTestClient();
 
         using var search = await client.PostAsJsonAsync("/api/v1/corpus/search",
-            new { query = "INV-42", scope = "root", root_id = rootId });
+            new { query = "INV-42", detail = "full", scope = "root", root_id = rootId });
         Assert.Equal(HttpStatusCode.OK, search.StatusCode);
         using var searchJson = JsonDocument.Parse(await search.Content.ReadAsStringAsync());
         var hit = Assert.Single(searchJson.RootElement.GetProperty("result").GetProperty("results").EnumerateArray());
         Assert.Equal(canonicalText, hit.GetProperty("passage").GetString());
         Assert.Equal(rootId, hit.GetProperty("rootId").GetGuid());
         var evidenceRef = hit.GetProperty("evidenceRef").GetString();
+        Assert.True(evidenceRef!.Length > 100);
+        using var limited = await client.PostAsJsonAsync("/api/v1/corpus/search",
+            new { query = "INV-42", match_mode = "literal", scope = "root", root_id = rootId, passage_characters = 32 });
+        using var limitedJson = JsonDocument.Parse(await limited.Content.ReadAsStringAsync());
+        var clipped = Assert.Single(limitedJson.RootElement.GetProperty("result").GetProperty("results").EnumerateArray());
+        var excerpt = clipped.GetProperty("passage").GetString()!;
+        Assert.Contains("INV-42", excerpt, StringComparison.Ordinal);
+        Assert.InRange(excerpt.Length, 6, 32);
+        Assert.Equal(excerpt, canonicalText.Substring(clipped.GetProperty("startOffset").GetInt32(), excerpt.Length));
+        Assert.Contains("passage-bounded", clipped.GetRawText(), StringComparison.Ordinal);
+        var handle = clipped.GetProperty("evidenceRef").GetString()!;
+        Assert.InRange(handle.Length, 22, 32);
+        var mcp = new NativeV1McpTools(new CorpusOnlyFacade(service), app.Services.GetRequiredService<NativeV1RequestMapper>(), new());
+        var reply = await mcp.CorpusRead(handle, 0);
+        using var replyJson = JsonDocument.Parse(Assert.IsType<ModelContextProtocol.Protocol.TextContentBlock>(reply.Content.Single()).Text!);
+        Assert.Equal(excerpt, replyJson.RootElement.GetProperty("result").GetProperty("text").GetString());
+        Assert.Equal(handle, replyJson.RootElement.GetProperty("result").GetProperty("evidenceRef").GetString());
 
         using var read = await client.PostAsJsonAsync("/api/v1/corpus/read",
             new { evidence_ref = evidenceRef, context_characters = 0 });
@@ -328,7 +374,11 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
         using var packetRecord = JsonDocument.Parse(packet[(packet.IndexOf('\n') + 1)..]);
         Assert.Equal(canonicalText, packetRecord.RootElement.GetProperty("passage").GetString());
         var hookReference = packetRecord.RootElement.GetProperty("evidence_ref").GetString()!;
-        Assert.Equal(canonicalText, (await service.ReadAsync(new CorpusReadRequest(hookReference, 0), CancellationToken.None)).Text);
+        Assert.StartsWith("e1.", hookReference, StringComparison.Ordinal);
+        Assert.Equal(canonicalText, (await service.ReadAsync(new CorpusReadRequest(handles.Resolve(hookReference), 0), CancellationToken.None)).Text);
+        using var hookRead = await client.PostAsJsonAsync("/api/v1/corpus/read", new { evidence_ref = hookReference, context_characters = 0 });
+        using var hookReadJson = JsonDocument.Parse(await hookRead.Content.ReadAsStringAsync());
+        Assert.Equal(canonicalText, hookReadJson.RootElement.GetProperty("result").GetProperty("text").GetString());
         using var unscopedHook = await client.PostAsJsonAsync("/native/v1/codex/hooks/UserPromptSubmit",
             new { prompt = "evidence marker" });
         Assert.Equal("{\"continue\":true}", await unscopedHook.Content.ReadAsStringAsync());
@@ -340,6 +390,9 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
             record.IsDeleted = true;
             await context.SaveChangesAsync();
         }
+        using var staleShort = await client.PostAsJsonAsync("/api/v1/corpus/read", new { evidence_ref = handle });
+        using var staleShortJson = JsonDocument.Parse(await staleShort.Content.ReadAsStringAsync());
+        Assert.Equal("evidence-stale", staleShortJson.RootElement.GetProperty("reasonCode").GetString());
         using var stale = await client.PostAsJsonAsync("/api/v1/corpus/read",
             new { evidence_ref = evidenceRef, context_characters = 128 });
         using var staleJson = JsonDocument.Parse(await stale.Content.ReadAsStringAsync());
@@ -364,7 +417,7 @@ public sealed partial class CorpusRetrievalEndToEndTests(NativeSqlServerFixture 
             ValueTask.FromResult(new RerankResult(passages.Select((p, i) => new RerankScore(p.PassageId, -i)).ToArray(), RerankerFingerprint));
     }
 
-    private static async Task WaitForFullTextAsync(IDbContextFactory<FluxKnowledgeDbContext> factory)
+    internal static async Task WaitForFullTextAsync(IDbContextFactory<FluxKnowledgeDbContext> factory)
     {
         await using var db = await factory.CreateDbContextAsync();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

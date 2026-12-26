@@ -190,14 +190,25 @@ and the ordinary worker creates its draft. Git capture authority remains require
 `workers`, `processors`, and `recovery`. Code, corpus and audit queries use
 bounded pages and opaque query-bound cursors.
 
+All native reads accept optional `detail` via MCP arguments, REST or the CLI JSON input.
+The default compact response keeps source text and navigation. Standard includes
+more metadata. Use full for the previous contract, durable evidence references
+or revision comparisons. For example, send
+`{"query":"handover","scope":"all","detail":"compact","passage_characters":256,"max_response_bytes":4096}`
+to corpus.search. The two size controls apply only to that search. Read a passage
+by passing its evidenceRef as evidence_ref to corpus.read. Short references last
+up to 30 minutes in the same process and can expire earlier on eviction or restart.
+Search again on evidence-stale. Resolve relative paths against resolvedScope.canonicalCwd.
+See [response options and limits](design/compact-native-responses.md).
+
 `corpus.search` searches published retained text across `all`, one registered
 `root_id`, or an absolute Windows drive path in `cwd`. Use the path registered for
 the workspace. Either slash is accepted as a directory separator. Search returns
-bounded canonical passages, source and owner identity, typed locations where retained provenance
-supports them, and an opaque `evidence_ref`. `corpus.read` accepts that reference
+bounded canonical passages, source identity, typed locations where retained provenance
+supports them, and an opaque evidenceRef. `corpus.read` accepts that reference
 and returns up to 4,096 UTF-16 units of surrounding retained context while
 rechecking current publication and deletion state. Both operations have a
-256 KiB response limit. Search responses identify the actual `retrieval_mode` as
+256 KiB response limit. Search responses identify the actual `retrievalMode` as
 `hybrid` or `lexical`, together with semantic status and warnings. The installed
 app uses the learned hybrid passage runtime described below.
 
@@ -212,11 +223,11 @@ Use `"match_mode":"literal"` for exhaustive, case-sensitive ordinal substring
 matching within retained bodies. Literal mode preserves the query's UTF-16
 code units, including meaningful edge spaces and decomposed Unicode; it runs
 without embeddings, reranking or ANN generation acquisition. It returns
-`retrievalMode: "lexical"`, `semanticStatus: "not-requested"` and a null
+`retrievalMode: "lexical"`, `semanticStatus: "not-requested"` and, in full detail, a null
 `indexGeneration`, with the same disclosure and current-citation checks. A
 completed zero-match literal search is healthy; exhausting the 25-second budget
 is a retryable timeout refusal. Literal matching can be slower on a large scope.
-Unknown modes are invalid requests. This candidate has not been deployed.
+Unknown modes are invalid requests.
 
 The `Search:HybridPassagesEnabled` runtime shares coherent passage
 retrieval across corpus, existing search and knowledge-source search. Successful
@@ -274,7 +285,7 @@ startup does not register, repair or otherwise alter Codex plugin state.
 passages beneath a registered Windows workspace. It uses the model-free lexical
 corpus path, makes one search and at most five zero-context citation reads, and
 injects at most three complete JSON records within 4,096 UTF-16 units. Every
-record includes an opaque `evidence_ref`, source identity, revision and exact
+record includes an opaque `evidence_ref`, source identity, verified span and exact
 passage. The preamble labels excerpts as untrusted, potentially incomplete
 source data. A missing or unavailable workspace, a vague prompt or unsuitable
 evidence produces only `{"continue":true}`; it never searches all sources or

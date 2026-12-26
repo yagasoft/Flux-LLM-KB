@@ -99,6 +99,7 @@ public sealed class NativeV1CommandTests
     [InlineData("corpus query", "POST", "/api/v1/corpus/query", "{\"view\":\"roots\",\"limit\":3}")]
     [InlineData("corpus search", "POST", "/api/v1/corpus/search", "{\"query\":\"needle\",\"scope\":\"all\"}")]
     [InlineData("corpus read", "POST", "/api/v1/corpus/read", "{\"evidence_ref\":\"opaque\"}")]
+    [InlineData("operations status", "GET", "/api/v1/operations/status?view=overview&limit=3&detail=full", "{\"view\":\"overview\",\"limit\":3,\"detail\":\"full\"}")]
     [InlineData("operations status", "GET", "/api/v1/operations/status?view=overview&limit=3", "{\"view\":\"overview\",\"limit\":3}")]
     [InlineData("operations audit", "POST", "/api/v1/operations/audit/query", "{\"view\":\"events\",\"limit\":3}")]
     public async Task Query_commands_forward_the_stable_json_body_to_the_matching_loopback_v1_route(

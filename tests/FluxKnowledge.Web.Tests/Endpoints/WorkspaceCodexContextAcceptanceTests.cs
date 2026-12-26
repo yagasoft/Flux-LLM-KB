@@ -65,6 +65,8 @@ public sealed class WorkspaceCodexContextAcceptanceTests(NativeSqlServerFixture 
             await context.SaveChangesAsync();
         }
 
+        await CorpusRetrievalEndToEndTests.WaitForFullTextAsync(factory);
+        var handles = new CorpusEvidenceHandles();
         var corpus = new CorpusRetrievalService(new SqlCorpusRetrievalReader(factory),
             new CorpusEvidenceCodec(new EphemeralDataProtectionProvider()), new LocalPrivateContentDisclosure());
         var builder = WebApplication.CreateBuilder();
@@ -72,7 +74,7 @@ public sealed class WorkspaceCodexContextAcceptanceTests(NativeSqlServerFixture 
         builder.Services.AddSingleton<INativeV1Facade>(new ThrowingFacade());
         builder.Services.AddSingleton<INativeOperationStore>(new SqlNativeOperationStore(factory, TimeProvider.System));
         builder.Services.AddSingleton<ICodexHookAuditWriter>(new SqlCodexHookAuditWriter(factory));
-        builder.Services.AddSingleton<ICodexPromptContextService>(new CodexPromptContextService(corpus));
+        builder.Services.AddSingleton<ICodexPromptContextService>(new CodexPromptContextService(corpus, handles: handles));
         builder.Services.AddSingleton<NativeCodexHookService>();
         await using var app = builder.Build();
         app.Use(async (context, next) =>
@@ -117,7 +119,7 @@ public sealed class WorkspaceCodexContextAcceptanceTests(NativeSqlServerFixture 
                     using var record = JsonDocument.Parse(line);
                     var reference = record.RootElement.GetProperty("evidence_ref").GetString()!;
                     var text = record.RootElement.GetProperty("passage").GetString();
-                    Assert.Equal(text, (await corpus.ReadAsync(new CorpusReadRequest(reference, 0), CancellationToken.None)).Text);
+                    Assert.Equal(text, (await corpus.ReadAsync(new CorpusReadRequest(handles.Resolve(reference), 0), CancellationToken.None)).Text);
                     if (item.Cwd == "main")
                         Assert.StartsWith(main + "\\", record.RootElement.GetProperty("source_identity").GetString()!,
                             StringComparison.OrdinalIgnoreCase);
