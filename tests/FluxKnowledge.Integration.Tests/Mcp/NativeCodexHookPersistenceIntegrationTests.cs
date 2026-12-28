@@ -315,12 +315,18 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
             session_id = session, turn_id = turn, last_assistant_message = reply
         });
 
-        var response = await CreateService().HandleAsync("Stop", payload, default);
+        var started = DateTimeOffset.UtcNow;
+        var factory = CreateRetryingFactory();
+        var response = await CreateService(auditWriter: new SqlCodexHookAuditWriter(factory)).HandleAsync("Stop", payload, default);
 
         Assert.True(response.Continue);
-        Assert.Equal("Native Codex hook could not access local knowledge; continuing.", response.SystemMessage);
+        Assert.Contains("possible secret", response.SystemMessage);
         Assert.DoesNotContain(marker, JsonSerializer.Serialize(response), StringComparison.Ordinal);
-        await using var context = await CreateRetryingFactory().CreateDbContextAsync();
+        await using var context = await factory.CreateDbContextAsync();
+        var audit = await context.AuditEvents.SingleAsync(item =>
+            item.EventType == "codex_hook.capture_withheld" && item.OccurredAtUtc >= started);
+        Assert.Equal("{}", audit.DetailsJson);
+        await AssertProjectedAsync(factory, audit);
         Assert.False(await context.KnowledgeItems.AnyAsync(note => note.SafeBody.Contains(marker)));
         Assert.False(await context.NativeOperationReceipts.AnyAsync(receipt =>
             receipt.ActorSurface == "codex-hook" && receipt.IdempotencyKey == StopIdempotencyKey(session, turn)));
@@ -762,7 +768,7 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
         Assert.DoesNotContain("private-summary-sentinel", visible.Message, StringComparison.Ordinal);
     }
 
-    private NativeCodexHookService CreateService(SqlNativeOperationStore? operationStore = null)
+    private NativeCodexHookService CreateService(SqlNativeOperationStore? operationStore = null, ICodexHookAuditWriter? auditWriter = null)
     {
         var factory = CreateRetryingFactory();
         operationStore ??= new SqlNativeOperationStore(factory, TimeProvider.System);
@@ -771,7 +777,7 @@ public sealed class NativeCodexHookPersistenceIntegrationTests(NativeSqlServerFi
             new SqlKnowledgeStore(factory),
             new LocalPrivateContentDisclosure());
         var facade = new NativeV1Facade(null!, null!, null!, null!, null!, null!, null!, commands);
-        return new NativeCodexHookService(facade, operationStore, knowledgeStore: new SqlKnowledgeStore(factory),
+        return new NativeCodexHookService(facade, operationStore, auditWriter: auditWriter, knowledgeStore: new SqlKnowledgeStore(factory),
             disclosure: new LocalPrivateContentDisclosure());
     }
 

@@ -55,6 +55,8 @@ public sealed class NativeCodexHookService(
     IKnowledgeStore? knowledgeStore = null,
     ILocalPrivateContentDisclosure? disclosure = null)
 {
+    private static readonly TimeSpan PromptBudget = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan AuditBudget = TimeSpan.FromMilliseconds(250);
     private const string ActorSurface = "codex-hook";
     private readonly INativeV1Facade _facade = facade ?? throw new ArgumentNullException(nameof(facade));
     private readonly INativeOperationStore _operationStore = operationStore ?? throw new ArgumentNullException(nameof(operationStore));
@@ -122,7 +124,8 @@ public sealed class NativeCodexHookService(
     {
         var prompt = RequiredText(payload, "prompt");
         var cwd = OptionalCwd(payload);
-        using var overallBudget = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
+        var started = _timeProvider.GetTimestamp();
+        using var overallBudget = new CancellationTokenSource(PromptBudget, _timeProvider);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, overallBudget.Token);
         try
         {
@@ -143,7 +146,7 @@ public sealed class NativeCodexHookService(
             }
 
             await RecordPromptAuditAsync(CodexHookAuditEvent.Preflight(result, _timeProvider.GetUtcNow()),
-                cancellationToken, overallBudget.Token).ConfigureAwait(false);
+                cancellationToken, overallBudget.Token, started).ConfigureAwait(false);
             return string.IsNullOrEmpty(result.AdditionalContext)
                 ? new NativeCodexHookResponse(true)
                 : new NativeCodexHookResponse(true, new NativeCodexHookSpecificOutput("UserPromptSubmit", result.AdditionalContext));
@@ -154,23 +157,33 @@ public sealed class NativeCodexHookService(
             await RecordPromptAuditAsync(CodexHookAuditEvent.ProcessingFailed(
                 failure.Classification, "user_prompt", failure.ExceptionType,
                 failure.SqlErrorNumber, _timeProvider.GetUtcNow()),
-                cancellationToken, overallBudget.Token).ConfigureAwait(false);
+                cancellationToken, overallBudget.Token, started).ConfigureAwait(false);
             return new NativeCodexHookResponse(true,
                 SystemMessage: "Native Codex hook could not access local knowledge; continuing.");
         }
     }
 
     private async ValueTask RecordPromptAuditAsync(CodexHookAuditEvent auditEvent,
-        CancellationToken callerToken, CancellationToken overallToken)
+        CancellationToken callerToken, CancellationToken overallToken, long started)
     {
-        if (overallToken.IsCancellationRequested) return;
-        using var auditBudget = new CancellationTokenSource(TimeSpan.FromMilliseconds(250), _timeProvider);
+        callerToken.ThrowIfCancellationRequested();
+        // A cancelled search can take most of the remaining time to unwind.
+        // Avoid starting a SQL write when less than 50 ms remains.
+        if (overallToken.IsCancellationRequested || PromptBudget - _timeProvider.GetElapsedTime(started) < TimeSpan.FromMilliseconds(50))
+        {
+            _logger.LogDebug("Native Codex prompt audit skipped near the request deadline.");
+            return;
+        }
+        using var auditBudget = new CancellationTokenSource(AuditBudget, _timeProvider);
         using var auditLinked = CancellationTokenSource.CreateLinkedTokenSource(callerToken, overallToken, auditBudget.Token);
         try
         {
             await RecordAuditAsync(auditEvent, auditLinked.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && auditLinked.IsCancellationRequested)
+        {
+            _logger.LogDebug("Native Codex prompt audit reached its deadline.");
+        }
     }
 
     private async ValueTask<NativeCodexHookResponse> HandleStopAsync(JsonElement payload, CancellationToken cancellationToken)
@@ -241,6 +254,22 @@ public sealed class NativeCodexHookService(
                 cancellationToken).ConfigureAwait(false);
             await PublishEventsAsync(cancellationToken).ConfigureAwait(false);
             return new NativeCodexHookResponse(true);
+        }
+        catch (NativeOperationException exception) when (phase == "preview" && exception.ReasonCode == "secret-content-withheld")
+        {
+            await RecordAuditAsync(new CodexHookAuditEvent(CodexHookAuditOutcome.CaptureWithheld, _timeProvider.GetUtcNow()),
+                cancellationToken).ConfigureAwait(false);
+            return new NativeCodexHookResponse(true,
+                SystemMessage: "FluxKnowledge detected a possible secret in this reply. Nothing was saved.");
+        }
+        catch (SqlException exception) when (phase == "receipt_lookup" && exception.Number == 2)
+        {
+            // During SQL startup an audit write would wait on the same unavailable endpoint again.
+            cancellationToken.ThrowIfCancellationRequested();
+            _logger.LogWarning("Native Codex Stop persistence failed at {Phase} (SQL Server unavailable, error {SqlNumber}). Audit skipped.",
+                phase, exception.Number);
+            return new NativeCodexHookResponse(true,
+                SystemMessage: "FluxKnowledge could not reach SQL Server. This reply was not saved.");
         }
         catch (NativeCodexHookInputException)
         {
@@ -338,17 +367,46 @@ public sealed class NativeCodexHookService(
         if (_auditWriter is null) return;
         try
         {
-            await _auditWriter.AppendAsync(auditEvent, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _auditWriter.AppendAsync(auditEvent, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (SqlErrorNumber(exception) == 1205 && !cancellationToken.IsCancellationRequested)
+            {
+                // SQL rolled the victim transaction back. Retry only the audit, with the same deadline.
+                await _auditWriter.AppendAsync(auditEvent, cancellationToken).ConfigureAwait(false);
+            }
             await PublishEventsAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (cancellationToken.IsCancellationRequested && IsCancellation(exception))
         {
-            throw;
+            throw new OperationCanceledException("Hook audit cancelled.", exception, cancellationToken);
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            _logger.LogWarning("Native Codex hook audit persistence failed.");
+            _logger.LogWarning(AuditDiagnostic(exception),
+                "Native Codex hook audit persistence failed. Outcome {Outcome}, SQL error {SqlNumber}, cancellation requested {Cancelled}.",
+                auditEvent.Outcome, SqlErrorNumber(exception), cancellationToken.IsCancellationRequested);
         }
+    }
+
+    private static bool IsCancellation(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+            if (current is OperationCanceledException) return true;
+        return false;
+    }
+
+    // Provider messages and exception Data can include SQL values. Preserve types, codes and
+    // the original call sites without forwarding messages, source paths or request data.
+    private static Exception AuditDiagnostic(Exception exception, int depth = 0)
+    {
+        var inner = depth < 5 && exception.InnerException is { } nested ? AuditDiagnostic(nested, depth + 1) : null;
+        var diagnostic = new Exception($"{exception.GetType().FullName} (0x{exception.HResult:X8})", inner);
+        var stack = new System.Diagnostics.StackTrace(exception, false).ToString();
+        if (!string.IsNullOrWhiteSpace(stack))
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.SetRemoteStackTrace(diagnostic, stack);
+        return diagnostic;
     }
 
     private async ValueTask PublishEventsAsync(CancellationToken cancellationToken)

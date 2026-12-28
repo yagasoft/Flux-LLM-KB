@@ -3336,6 +3336,7 @@ if ($PlanOnly) {
     [ordered]@{
         mode = "plan-only"
         site_name = "FluxKnowledge"
+        claude_adapter = 'Routine releases only: refresh the registered I:\FluxKnowledge\ClaudeCode\flux-hook.ps1 from the release commit after readiness, preserving edits and a previous copy.'
         site_url = "http://127.0.0.1:5137"
         application_root = $CanonicalDeployRoot
         interactive_host_root = $InteractiveHostRoot
@@ -4344,10 +4345,21 @@ try {
     $recoveryReferenceAudit=Complete-DeploymentRecoveryReferenceWrite -Lease $recoveryWriter `
         -ConnectionString (Get-DeploymentSqlConnectionString) -WebRoot $candidateRoot `
         -IndexRoot (Join-Path $CanonicalLiveRoot 'Data/Index')
+    $claudeAdapter = @{status='not-routine'}
+    if ($routineRelease) {
+        try {
+            $claudeAdapter = & (Join-Path $PSScriptRoot 'update-claude-adapter.ps1') -SourceRoot $SourceRoot -Commit $commit
+        }
+        catch {
+            # The service has already been released. An adapter update must not trigger IIS recovery.
+            $claudeAdapter = @{status='failed';exception=$_.Exception.GetType().FullName}
+        }
+    }
     [ordered]@{
         ok = $true
         mode = "applied"
         commit = $commit
+        claude_adapter = $claudeAdapter
         release_root = $releaseRoot
         rollback_payload = $swap.PreviousPayload
         recovery_reference_audit = $recoveryReferenceAudit

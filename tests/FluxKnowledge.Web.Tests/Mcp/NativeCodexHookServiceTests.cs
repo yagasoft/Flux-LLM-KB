@@ -1,3 +1,5 @@
+using System.Reflection;
+using Microsoft.Data.SqlClient;
 using System.Text.Json;
 using System.Diagnostics;
 using FluxKnowledge.Application.IntegrationV1;
@@ -255,6 +257,155 @@ public sealed class NativeCodexHookServiceTests
         Assert.Contains("private-preview-sentinel", audit.ExceptionText, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Secret_policy_refusal_is_a_distinct_outcome_without_retaining_the_reply()
+    {
+        var logger = new RecordingLogger();
+        var audits = new RecordingCodexHookAuditWriter();
+        var service = new NativeCodexHookService(new PreviewFailingFacade(
+            new NativeOperationException("secret-content-withheld")), new RecordingOperationStore(), logger, audits);
+        var response = await service.HandleAsync("Stop", StopInput(), CancellationToken.None);
+
+        Assert.True(response.Continue);
+        Assert.Contains("possible secret", response.SystemMessage);
+        Assert.Empty(logger.Entries);
+        var audit = Assert.Single(audits.Entries);
+        Assert.Equal(CodexHookAuditOutcome.CaptureWithheld, audit.Outcome);
+        Assert.Null(audit.ExceptionText);
+        Assert.DoesNotContain("sensitive", JsonSerializer.Serialize(audit));
+    }
+
+    [Fact]
+    public async Task Receipt_connection_failure_does_not_open_a_second_connection_for_diagnostics()
+    {
+        var logger = new RecordingLogger();
+        var audits = new RecordingCodexHookAuditWriter();
+        var facade = new RecordingFacade([]);
+        var service = new NativeCodexHookService(facade, new RecordingOperationStore(SqlFailure(2)), logger, audits);
+        var response = await service.HandleAsync("Stop", StopInput(), CancellationToken.None);
+
+        Assert.True(response.Continue);
+        Assert.Contains("SQL Server", response.SystemMessage);
+        Assert.Empty(audits.Entries);
+        Assert.Equal(0, facade.PreviewCalls);
+        var warning = Assert.Single(logger.Entries);
+        Assert.Contains("receipt_lookup", warning.Message);
+        Assert.Contains("2", warning.Message);
+        Assert.DoesNotContain("sensitive", warning.Message);
+    }
+
+    [Fact]
+    public async Task Audit_warning_includes_exception_diagnostics_without_echoing_private_text()
+    {
+        var logger = new RecordingLogger();
+        var service = new NativeCodexHookService(new RecordingFacade([]), new RecordingOperationStore(), logger,
+            new FaultingAuditWriter(new InvalidOperationException("secret-sentinel", SqlFailure(208))));
+        var response = await service.HandleAsync("UserPromptSubmit", Json("""{"prompt":"private-prompt"}"""), CancellationToken.None);
+
+        Assert.True(response.Continue);
+        Assert.Null(response.SystemMessage);
+        var warning = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.NotNull(warning.Exception);
+        Assert.Contains("InvalidOperationException", warning.Exception.ToString());
+        Assert.Contains("208", warning.Message);
+        Assert.DoesNotContain("secret-sentinel", warning.Message + warning.Exception);
+        Assert.DoesNotContain("private-prompt", warning.Message + warning.Exception);
+    }
+
+    [Fact]
+    public async Task Prompt_audit_handles_wrapped_deadline_without_claiming_a_database_outage()
+    {
+        var logger = new RecordingLogger();
+        var service = new NativeCodexHookService(new RecordingFacade([]), new RecordingOperationStore(), logger,
+            new FaultingAuditWriter(new InvalidOperationException("wrapper",
+                new OperationCanceledException("cancelled", new IOException())), wait: true));
+        var response = await service.HandleAsync("UserPromptSubmit", Json("""{"prompt":"question"}"""), CancellationToken.None);
+        Assert.True(response.Continue);
+        Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Debug && entry.Message.Contains("deadline"));
+        Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Deadlock_retries_only_the_rolled_back_audit_once()
+    {
+        var writer = new FaultingAuditWriter(SqlFailure(1205));
+        var logger = new RecordingLogger();
+        var service = new NativeCodexHookService(new RecordingFacade([]), new RecordingOperationStore(), logger, writer);
+        var response = await service.HandleAsync("UserPromptSubmit", Json("""{"prompt":"question"}"""), CancellationToken.None);
+        Assert.True(response.Continue);
+        Assert.Equal(2, writer.Calls);
+        Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Search_unwinding_near_deadline_leaves_no_time_to_start_an_audit()
+    {
+        var audits = new RecordingCodexHookAuditWriter();
+        var service = new NativeCodexHookService(new RecordingFacade([]), new RecordingOperationStore(),
+            auditWriter: audits, timeProvider: new LateClock(),
+            promptContext: new RecordingContext(new CodexPromptContextResult("context", "context-injected", 1, 1, 1980)));
+        var response = await service.HandleAsync("UserPromptSubmit", Json("""{"prompt":"question"}"""), CancellationToken.None);
+        Assert.Equal("context", response.HookSpecificOutput?.AdditionalContext);
+        Assert.Empty(audits.Entries);
+    }
+
+    private sealed class LateClock : TimeProvider
+    {
+        private int _calls;
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => _calls++ == 0 ? 0 : 1980;
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_is_not_treated_as_an_audit_deadline()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var writer = new CancellingWriter(cancellation);
+        var service = new NativeCodexHookService(new RecordingFacade([]), new RecordingOperationStore(),
+            auditWriter: writer);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.HandleAsync("UserPromptSubmit", Json("""{"prompt":"question"}"""), cancellation.Token).AsTask());
+    }
+
+    private sealed class CancellingWriter(CancellationTokenSource caller) : ICodexHookAuditWriter
+    {
+        public ValueTask AppendAsync(CodexHookAuditEvent auditEvent, CancellationToken cancellationToken)
+        {
+            caller.Cancel();
+            throw new OperationCanceledException("cancelled", new IOException(), cancellationToken);
+        }
+    }
+
+    private static JsonElement StopInput() => Json("""{"session_id":"s","turn_id":"t","last_assistant_message":"sensitive"}""");
+
+    private sealed class FaultingAuditWriter(Exception failure, bool wait = false) : ICodexHookAuditWriter
+    {
+        public int Calls { get; private set; }
+        public async ValueTask AppendAsync(CodexHookAuditEvent auditEvent, CancellationToken cancellationToken)
+        {
+            Calls++;
+            if (wait)
+            {
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+                catch (OperationCanceledException) { throw failure; }
+            }
+            throw failure;
+        }
+    }
+
+    private static SqlException SqlFailure(int number)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var error = (SqlError)Activator.CreateInstance(typeof(SqlError), flags, null,
+            [number, (byte)0, (byte)14, "synthetic-server", "synthetic", string.Empty, 1, 0, null], null)!;
+        var errors = (SqlErrorCollection)Activator.CreateInstance(typeof(SqlErrorCollection), flags, null, null, null)!;
+        typeof(SqlErrorCollection).GetMethod("Add", flags)!.Invoke(errors, [error]);
+        return (SqlException)typeof(SqlException).GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+            .Single(method => method.Name == "CreateException" && method.GetParameters().Length == 2)
+            .Invoke(null, [errors, "synthetic-server"])!;
+    }
+
     private static JsonElement Json(string value)
     {
         using var document = JsonDocument.Parse(value);
@@ -322,10 +473,11 @@ public sealed class NativeCodexHookServiceTests
         }
     }
 
-    private sealed class RecordingOperationStore : INativeOperationStore
+    private sealed class RecordingOperationStore(Exception? failure = null) : INativeOperationStore
     {
         public HashSet<string> CompletedKeys { get; } = new(StringComparer.Ordinal);
         public ValueTask<NativeActionReceipt?> FindReceiptAsync(string idempotencyKey, string actorSurface, CancellationToken cancellationToken) =>
+            failure is not null ? ValueTask.FromException<NativeActionReceipt?>(failure) :
             ValueTask.FromResult<NativeActionReceipt?>(CompletedKeys.Contains(idempotencyKey)
                 ? new NativeActionReceipt(Guid.Empty, true, "completed", null)
                 : null);
@@ -357,13 +509,13 @@ public sealed class NativeCodexHookServiceTests
             ValueTask.FromException<NativeActionReceipt>(new NativeOperationException("confirmation-mismatch"));
     }
 
-    private sealed class PreviewFailingFacade : INativeV1Facade
+    private sealed class PreviewFailingFacade(Exception? failure = null) : INativeV1Facade
     {
         public ValueTask<object> ExecuteQueryAsync(string family, object request, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
         public ValueTask<NativeActionPreview> PreviewAsync(string family, object command, string surface, CancellationToken cancellationToken) =>
-            ValueTask.FromException<NativeActionPreview>(new InvalidOperationException("private-preview-sentinel"));
+            ValueTask.FromException<NativeActionPreview>(failure ?? new InvalidOperationException("private-preview-sentinel"));
 
         public ValueTask<NativeActionReceipt> CommitAsync(string family, object command, string confirmationId, string idempotencyKey, string surface, CancellationToken cancellationToken) =>
             throw new NotSupportedException();

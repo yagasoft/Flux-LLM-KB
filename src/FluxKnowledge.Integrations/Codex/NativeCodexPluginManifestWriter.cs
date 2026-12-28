@@ -290,6 +290,37 @@ public sealed class NativeCodexPluginManifestWriter
 
 private const string NativeHookAdapter = """
 param([Parameter(Mandatory = $true)][ValidateSet('UserPromptSubmit', 'PreCompact', 'Stop')][string]$EventName)
+$ErrorActionPreference = 'Stop'
+$phase = 'input'
+
+function Write-FluxHookFailure([System.Exception]$failure) {
+    # Messages, ErrorRecords, response bodies and invocation text may contain private input.
+    try {
+        if (-not [IO.Path]::IsPathRooted($env:LOCALAPPDATA)) { return }
+        $dir = [IO.Path]::Combine($env:LOCALAPPDATA, 'FluxKnowledge', 'Hooks')
+        $null = [IO.Directory]::CreateDirectory($dir)
+        $path = [IO.Path]::Combine($dir, 'codex.jsonl')
+        $entry = [ordered]@{
+            utc = [DateTime]::UtcNow.ToString('o')
+            adapter = 'codex'
+            event = $EventName
+            phase = $phase
+            exception = $failure.GetType().FullName
+            hresult = $failure.HResult
+            cause = $failure.GetBaseException().GetType().FullName
+        }
+        if ($null -ne $failure.Response.StatusCode) { $entry.status = [int]$failure.Response.StatusCode }
+        $cause = $failure.GetBaseException()
+        if ($cause -is [System.Net.Sockets.SocketException]) { $entry.socketError = [int]$cause.SocketErrorCode }
+        if ([IO.File]::Exists($path) -and [IO.FileInfo]::new($path).Length -ge 1MB) {
+            [IO.File]::Delete($path + '.1')
+            [IO.File]::Move($path, $path + '.1')
+        }
+        $line = ($entry | ConvertTo-Json -Compress) + [Environment]::NewLine
+        [IO.File]::AppendAllText($path, $line, [Text.UTF8Encoding]::new($false))
+    } catch { } # Diagnostic I/O must never interfere with the hook response.
+}
+
 try {
     $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -300,7 +331,9 @@ try {
     finally {
         $reader.Dispose()
     }
+    $phase = 'transport'
     $response = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:5137/native/v1/codex/hooks/$EventName" -ContentType 'application/json; charset=utf-8' -Body $utf8.GetBytes($payload) -TimeoutSec 10
+    $phase = 'response'
     $output = [ordered]@{ continue = if ($null -eq $response.continue) { $true } else { [bool]$response.continue } }
     if ($EventName -eq 'UserPromptSubmit' -and $null -ne $response.hookSpecificOutput) {
         $context = [string]$response.hookSpecificOutput.additionalContext
@@ -315,6 +348,7 @@ try {
     $output | ConvertTo-Json -Compress -Depth 8
 }
 catch {
+    Write-FluxHookFailure $_.Exception
     [ordered]@{ continue = $true; systemMessage = 'Native Codex hook transport unavailable; continuing.' } | ConvertTo-Json -Compress
 }
 """;

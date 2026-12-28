@@ -6,7 +6,8 @@ public enum CodexHookAuditOutcome
     PreflightContextInjected,
     PreflightNoContext,
     InputRejected,
-    ProcessingFailed
+    ProcessingFailed,
+    CaptureWithheld
 }
 
 /// <summary>Contains no hook payload text; a bounded exception text is retained only for operator diagnosis.</summary>

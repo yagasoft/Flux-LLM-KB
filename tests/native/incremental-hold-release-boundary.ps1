@@ -49,7 +49,10 @@ function Restore-InteractiveHostPayload { param($PreviousRoot, $LiveRoot)
     [IO.File]::WriteAllText((Join-Path $LiveRoot 'version'), [IO.File]::ReadAllText((Join-Path $PreviousRoot 'version')))
 }
 function Enable-ScheduledTask { param($TaskName) $calls.Enables++ }
-function Complete-RecoveryReferenceWrite { param($Lease)
+function Get-DeploymentSqlConnectionString { 'disposable' }
+function Complete-DeploymentRecoveryReferenceWrite { param($Lease, $ConnectionString, $WebRoot, $IndexRoot)
+    Assert-True ($ConnectionString -ceq 'disposable' -and $WebRoot -ceq $candidateRoot -and
+        $IndexRoot -ceq (Join-Path $CanonicalLiveRoot 'Data/Index')) 'Unexpected recovery audit inputs.'
     Assert-True ([object]::ReferenceEquals($Lease, $recoveryWriter)) 'The wrong Recovery writer was completed.'
     $calls.WriterCompletions++
 }
@@ -71,8 +74,20 @@ function Test-IncrementalRollbackHoldRelease {
 $testRoot = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ('flux-release-boundary-' + [guid]::NewGuid().ToString('N'))))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {
-    foreach ($failurePoint in @('before-boundary', 'remove-before', 'remove-after', 'post-release-probe', 'none')) {
+    # Run the extracted block from a fixture script so PSScriptRoot cannot reach a real adapter updater.
+    $afterSwapPath = Join-Path $testRoot 'after-swap.ps1'
+    [IO.File]::WriteAllText($afterSwapPath, $afterSwap.ToString())
+    [IO.File]::WriteAllText((Join-Path $testRoot 'update-claude-adapter.ps1'), @'
+param($SourceRoot, $Commit)
+$calls.AdapterUpdates++
+if ($failurePoint -eq 'adapter-failure') { throw 'synthetic adapter failure' }
+@{status='updated';commit=$Commit}
+'@)
+    foreach ($failurePoint in @('before-boundary', 'remove-before', 'remove-after', 'post-release-probe', 'adapter-failure', 'routine', 'none')) {
         $releaseRoot = Join-Path $testRoot $failurePoint
+        $CanonicalLiveRoot = $releaseRoot
+        $candidateRoot = Join-Path $releaseRoot 'candidate'
+        $routineRelease = $failurePoint -ne 'none'
         $CanonicalDeployRoot = Join-Path $releaseRoot 'web'
         $InteractiveHostRoot = Join-Path $releaseRoot 'companion'
         $interactiveHostPreviousRoot = Join-Path $releaseRoot 'previous-companion'
@@ -98,6 +113,7 @@ try {
         $loopbackOrigin = @{ Origin = 'http://127.0.0.1:1' }; $ReadinessTimeoutSeconds = 1
         $StoppedRecoveryReadinessBudgetSeconds = 0
         $calls = @{ Removes = 0; Restores = 0; Enables = 0; CleanupChecks = 0; WriterCompletions = 0; WriterClosures = 0 }
+        $calls.AdapterUpdates = 0
         $mutex = [Threading.Mutex]::new($false)
         $leaseAcquired = $mutex.WaitOne(0)
         $reported = $null
@@ -108,7 +124,7 @@ try {
                     [IO.File]::WriteAllText((Join-Path $CanonicalDeployRoot 'version'), 'old')
                     throw 'injected held swap failure'
                 }
-                . $afterSwap | Out-Null
+                $result = . $afterSwapPath | ConvertFrom-Json
             }
             catch { . $recover }
         }
@@ -116,7 +132,9 @@ try {
         finally { try { . $finish } catch { $reported = $_.Exception.Message } }
         $web = [IO.File]::ReadAllText((Join-Path $CanonicalDeployRoot 'version'))
         $companion = [IO.File]::ReadAllText((Join-Path $InteractiveHostRoot 'version'))
-        Assert-True ($calls.WriterClosures -eq 1 -and $calls.WriterCompletions -eq $(if ($failurePoint -ceq 'none') { 1 } else { 0 })) `
+        $completed = $failurePoint -in 'none','routine','adapter-failure'
+        Assert-True ($calls.AdapterUpdates -eq [int]($completed -and $routineRelease)) 'Wrong adapter update count.'
+        Assert-True ($calls.WriterClosures -eq 1 -and $calls.WriterCompletions -eq [int]$completed) `
             'The owned Recovery writer must close on every outcome and complete only after successful release validation.'
         if ($failurePoint -ceq 'before-boundary') {
             Assert-True ($web -ceq 'old' -and $companion -ceq 'old' -and $calls.Restores -eq 1 -and
@@ -129,8 +147,13 @@ try {
                 "Release attempt allowed predecessor restoration or cleanup replay at $failurePoint."
             Assert-True ((Test-Path -LiteralPath $ValidationHoldPath) -eq ($failurePoint -ceq 'remove-before')) `
                 'The updater changed the hold after an ambiguous release.'
-            if ($failurePoint -ceq 'none') {
+            if ($completed) {
                 Assert-True ($null -eq $reported -and $holdReleased -and $calls.Enables -eq 1) 'Successful deployment bookkeeping changed.'
+                $expectedStatus = @{none='not-routine';routine='updated';'adapter-failure'='failed'}[$failurePoint]
+                Assert-True ($result.claude_adapter.status -ceq $expectedStatus) 'Unexpected Claude hook outcome.'
+                if ($failurePoint -eq 'routine') {
+                    Assert-True ($result.claude_adapter.commit -ceq $commit) 'Wrong adapter release commit.'
+                }
             }
             else {
                 Assert-True ($reported -like '*requires reconciliation*' -and $calls.Enables -eq 0) `

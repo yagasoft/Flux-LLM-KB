@@ -17,6 +17,7 @@ public sealed class SqlCodexHookAuditWriter(
         {
             CodexHookAuditOutcome.PreflightContextInjected => Draft("codex_hook.preflight_completed", "information", PreflightDetails("context_injected", auditEvent), auditEvent.OccurredAtUtc),
             CodexHookAuditOutcome.PreflightNoContext => Draft("codex_hook.preflight_completed", "information", PreflightDetails("no_context", auditEvent), auditEvent.OccurredAtUtc),
+            CodexHookAuditOutcome.CaptureWithheld => Draft("codex_hook.capture_withheld", "information", new { }, auditEvent.OccurredAtUtc),
             CodexHookAuditOutcome.InputRejected => Draft("codex_hook.input_rejected", "warning", new { reasonCode = "invalid_input" }, auditEvent.OccurredAtUtc),
             CodexHookAuditOutcome.ProcessingFailed => Draft("codex_hook.processing_failed", "warning", FailureDetails(auditEvent), auditEvent.OccurredAtUtc),
             _ => throw new ArgumentOutOfRangeException(nameof(auditEvent))

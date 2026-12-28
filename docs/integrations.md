@@ -315,6 +315,40 @@ actual Codex CLI prompt from the public acceptance workspace recorded one
 injected context event. See the [design](design/workspace-codex-context.md) for
 release and validation evidence.
 
+### Hook diagnostics
+
+The Claude Code and Codex adapters continue on failure. On Windows, local
+failures go to `%LOCALAPPDATA%\FluxKnowledge\Hooks\claude.jsonl` or
+`codex.jsonl`. Each file rotates at 1 MiB with one previous copy. Entries
+include UTC time, event, phase, exception types, HRESULT and available HTTP
+or socket codes. They exclude payloads, exception messages and response bodies.
+Logging is best effort. A failed log write cannot change the hook response.
+
+Claude Code runs `I:\FluxKnowledge\ClaudeCode\flux-hook.ps1` for all three events.
+PowerShell needs access to that directory and script. Launch failures happen
+before the adapter can log. Turn IDs are stored in
+`%LOCALAPPDATA%\FluxKnowledge\Hooks\state`.
+
+Edit [the maintained adapter](../scripts/claude-code/flux-hook.ps1) in source.
+After a successful routine incremental release, the updater checks the three
+direct commands in the deploying user's Claude settings and refreshes the
+installed I: adapter from the release commit. It never updates the profile
+copy or edits Claude settings. Only the exact reviewed legacy file or an
+unchanged managed script is eligible. Missing, linked and locally edited
+files are skipped. The `claude_adapter` result reports the outcome and any
+previous copy retained beside the script. To undo an adapter update, restore
+that backup after checking for newer edits. An adapter update failure leaves
+the released service running.
+
+The server records a secret filter refusal at preview as
+`codex_hook.capture_withheld`. It saves no reply and does not retry the write.
+If the Stop receipt lookup cannot connect to SQL Server (error 2), the server
+logs a warning and skips the second connection for the audit. The reply is
+not queued for later capture. An audit deadlock can retry once within the
+original deadline. The prompt audit is optional and is skipped if less than
+50 ms remains. Audit failure warnings include exception types, codes and
+call sites, with provider messages and exception data omitted.
+
 ### Search captured Codex replies by workspace
 
 Supply `cwd` to `knowledge.search` to search the saved assistant replies from
